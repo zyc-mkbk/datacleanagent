@@ -2,6 +2,14 @@
 
 在 macOS 终端运行数据清洗实验。Agent 从训练原始表与参考表开发可重放的清洗程序。宿主在隐藏的验证参考表上评分，保留最佳轮次，并独立重放后冻结程序。正式基准使用冻结程序执行一次测试。通用新数据流程把冻结程序应用到待清洗原始表。
 
+## 从 GitHub 恢复实验
+
+本仓库提供 Agent、图检测与联合清洗代码、工具与技能、评分配置和通用提示词。正式数据、模型权重和嵌入由实验环境单独提供。K29 联合清洗使用仓库内的 `examples/k29_graph/prompt.md`。
+
+复现八个历史 MIMIC 基准时，从已授权的本地实验归档把对应提示词原件放回 `prompts/`。这些文件包含住院标识或训练样例细节，文件名及内容 SHA-256 由 `benchmarks/profiles.json` 的 `prompt` 和 `prompt_sha256` 指定。数据、实验产物与本机模型密钥均由 Git 忽略。
+
+标签 `k29-1p6-rgcn-exp02` 对应该次服务器运行的可上传源码。完整源码快照和原始校验清单保存在训练服务器的 `~/datacleanagent_joint/runs/k29_mimicraw_1p6_rgcn/exp02/`。
+
 ## 启动
 
 已验证环境为 Python 3.11、AgentScope 2.0.4.post1 和 macOS 自带的 `sandbox-exec`。本机可直接使用已有的 `py311agent2` 环境。

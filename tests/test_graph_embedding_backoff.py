@@ -5,6 +5,8 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+pytest.importorskip("torch")
+
 from graph.cell_runtime import CellRuntimeError, _encode_target_values
 from graph.embedding import EmbeddingBatch, EmbeddingOutOfMemoryError
 

@@ -7,3 +7,25 @@ model_config.local.yaml
 .env
 runs/
 datasets/
+
+# Local data, private benchmark prompts and model assets
+/prompts/i48_1.6pct_mimicraw_val_prompt_v5.md
+/prompts/i48_4.7pct_mimicraw_val_prompt_v5.md
+/prompts/icu5000_1.6pct_mimicraw_val_prompt_v1.md
+/prompts/icu5000_4.7pct_mimicraw_val_prompt_v1.md
+/prompts/k29_1.6pct_mimicraw_val_prompt_v1.md
+/prompts/k29_4.7pct_mimicraw_val_prompt_v1.md
+/prompts/n18_1.6pct_mimicraw_val_prompt_v5.md
+/prompts/n18_4.7pct_mimicraw_val_prompt_v6.md
+outputs/
+artifacts/
+checkpoints/
+.env.*
+*.local.yaml
+*.pt
+*.pth
+*.safetensors
+*.npz
+*.npy
+*.pem
+*.key
