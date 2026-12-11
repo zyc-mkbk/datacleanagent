@@ -1,0 +1,242 @@
+{
+  "k29-1p6": {
+    "cohort": "k29",
+    "family": "mimic",
+    "tier": "1p6",
+    "dataset": "注入错误数据集/k29/K29_v2_rawerror_test1.6pct_4.2M_mimicrawerror",
+    "view": "val_views/k29_mimicraw_16",
+    "dataset_manifest": "v2_rawerror_k29_rebuild_final_report.json",
+    "dataset_manifest_sha256": "87d63cd2ca13297b36db26103457eb2975bd2f1acb55cbf842f7ae15515522dd",
+    "evaluation_manifest": "k29_gastritis_duodenitis_v3_1.json",
+    "evaluation_manifest_sha256": "6e94441b2527ff68da4848fbdaf785c763b6120565b74159db0b59a0f6c651ba",
+    "prompt": "k29_1.6pct_mimicraw_val_prompt_v1.md",
+    "prompt_sha256": "f8d9b99d8eaa82e34fba3abe6936d64c4d9f252826920b5db230e2bac8d72950",
+    "keys_sha256": {
+      "train": "d87b8a935378546eaad0756677e82fd495f58eac77d64937c25433949bb02794",
+      "validation": "03d86a8da32f843a8e2b6fb1fe3f4d22de241f4ca37528e10a7f58582deca72f",
+      "test": "bd36537f760d4cad9faf75a249216539e7320fc5f207c80e4445ab710ee322f9"
+    },
+    "historical_validation": "k29_mimicraw_1p6_val_seed666_v1",
+    "historical_test": "k29_mimicraw_1p6_test_seed666_v1"
+  },
+  "k29-4p7": {
+    "cohort": "k29",
+    "family": "mimic",
+    "tier": "4p7",
+    "dataset": "注入错误数据集/k29/K29_v2_rawerror_test4.7pct_14.1M_mimicrawerror",
+    "view": "注入错误数据集/k29_mimicraw_47",
+    "dataset_manifest": "v2_rawerror_k29_rebuild_final_report.json",
+    "dataset_manifest_sha256": "f47e31e42462341fd8330851fd86313b1318e1b2427f7a02638219da06b02acd",
+    "evaluation_manifest": "k29_gastritis_duodenitis_v3_1.json",
+    "evaluation_manifest_sha256": "6e94441b2527ff68da4848fbdaf785c763b6120565b74159db0b59a0f6c651ba",
+    "prompt": "k29_4.7pct_mimicraw_val_prompt_v1.md",
+    "prompt_sha256": "049ef02989cdf94853784b54ce98a5ac45f194d4cc49a13b7f64dea1ae7b9cce",
+    "keys_sha256": {
+      "train": "d87b8a935378546eaad0756677e82fd495f58eac77d64937c25433949bb02794",
+      "validation": "03d86a8da32f843a8e2b6fb1fe3f4d22de241f4ca37528e10a7f58582deca72f",
+      "test": "bd36537f760d4cad9faf75a249216539e7320fc5f207c80e4445ab710ee322f9"
+    },
+    "historical_validation": "k29_mimicraw_4p7_val_seed666_v1",
+    "historical_test": "k29_mimicraw_4p7_test_seed666_v1"
+  },
+  "i48-1p6": {
+    "cohort": "i48",
+    "family": "mimic",
+    "tier": "1p6",
+    "dataset": "注入错误数据集/i48/I48_atrial_fibrillation_v2_rawerror_mimicraw2_test1.6pct_411M",
+    "view": "val_views/i48_mimicraw2_16",
+    "dataset_manifest": "v2_rawerror_i48_final_report.json",
+    "dataset_manifest_sha256": "f4cf332fffc8215c3d74c9c07ac4eecff682ba945f2958b09c8bd973f131f32d",
+    "evaluation_manifest": "i48_atrial_fibrillation_ECG_v1.json",
+    "evaluation_manifest_sha256": "5618c2525c9504806e711f0c81f77997afaf967e4e3231af4878cd817c05153a",
+    "prompt": "i48_1.6pct_mimicraw_val_prompt_v5.md",
+    "prompt_sha256": "beeed442c825f18d030ed3057fe1a14bcc5069f3150ccd88d85ad739b0b05a04",
+    "keys_sha256": {
+      "train": "1fbed13db3116daaf4235919133f8b8516708b6924c693569627fb526fb3e887",
+      "validation": "da1d697a511df06a1637642965f58da118d904c2c0e43e806daae8045d9a8067",
+      "test": "3879a0e637f21c785a9a8264b846f230e2c7676b677b4187e7f445d887f44dc6"
+    },
+    "historical_validation": "i48_mimicraw2_1p6_val_seed666_v1",
+    "historical_test": "i48_mimicraw2_1p6_test_seed666_v1"
+  },
+  "i48-4p7": {
+    "cohort": "i48",
+    "family": "mimic",
+    "tier": "4p7",
+    "dataset": "注入错误数据集/i48/I48_atrial_fibrillation_v2_rawerror_mimicraw2_test4.7pct_411M",
+    "view": "val_views/i48_mimicraw2_47",
+    "dataset_manifest": "v2_rawerror_i48_final_report.json",
+    "dataset_manifest_sha256": "71a63dda27efa172bbdce88de3680e6e1da8ea97a364cb27f22155d2c1ef8f7a",
+    "evaluation_manifest": "i48_atrial_fibrillation_ECG_v1.json",
+    "evaluation_manifest_sha256": "5618c2525c9504806e711f0c81f77997afaf967e4e3231af4878cd817c05153a",
+    "prompt": "i48_4.7pct_mimicraw_val_prompt_v5.md",
+    "prompt_sha256": "36a90bb561faf31182da2b0ded6910f1b78f2159fb579ab5bd46726fc66a62d9",
+    "keys_sha256": {
+      "train": "1fbed13db3116daaf4235919133f8b8516708b6924c693569627fb526fb3e887",
+      "validation": "da1d697a511df06a1637642965f58da118d904c2c0e43e806daae8045d9a8067",
+      "test": "3879a0e637f21c785a9a8264b846f230e2c7676b677b4187e7f445d887f44dc6"
+    },
+    "historical_validation": "i48_mimicraw2_4p7_val_seed666_v1",
+    "historical_test": "i48_mimicraw2_4p7_test_seed666_v1"
+  },
+  "n18-1p6": {
+    "cohort": "n18",
+    "family": "mimic",
+    "tier": "1p6",
+    "dataset": "注入错误数据集/n18/N18_ckd_ED_v2_rawerror_mimicraw_test1.6pct_490M",
+    "view": "val_views/n18_mimicraw_16",
+    "dataset_manifest": "v2_rawerror_n18_final_report.json",
+    "dataset_manifest_sha256": "9fd46d2bc8b4682ddc6424dcedabd4ce723fc60a842bcd7f2afd945f94f0e200",
+    "evaluation_manifest": "n18_ckd_ED_notes_v1.json",
+    "evaluation_manifest_sha256": "13f1e8ee8d723cbf63762ef6afb25b129afaaf9df7c60878639a9949b8c13ff6",
+    "prompt": "n18_1.6pct_mimicraw_val_prompt_v5.md",
+    "prompt_sha256": "87529408adb6c7be81803d25bd48627dd726f025fbf488bba9cbd86374120dc8",
+    "keys_sha256": {
+      "train": "9cfcb7eeafb1d4fe60e8b3c6bd5739dd606ee08882fc6249104979c2140c7ee0",
+      "validation": "d09e10940976c1851f0daec796826bcd01920778878f52b4d4ecabda18347b5f",
+      "test": "1d2445c86c661e5360fd29a1f058fb1b16e28536b5b0c6a80b3423d6c65b758c"
+    },
+    "historical_validation": "n18_mimicraw_1p6_val_seed666_v2",
+    "historical_test": "n18_mimicraw_1p6_test_seed666_v1"
+  },
+  "n18-4p7": {
+    "cohort": "n18",
+    "family": "mimic",
+    "tier": "4p7",
+    "dataset": "注入错误数据集/n18/N18_ckd_ED_v2_rawerror_mimicraw_test4.7pct_490M",
+    "view": "val_views/n18_mimicraw_47",
+    "dataset_manifest": "v2_rawerror_n18_final_report.json",
+    "dataset_manifest_sha256": "7038a17e5197fb0619a648099583e87c69cace07f38301a0ac4afe40da9a9c94",
+    "evaluation_manifest": "n18_ckd_ED_notes_v1.json",
+    "evaluation_manifest_sha256": "13f1e8ee8d723cbf63762ef6afb25b129afaaf9df7c60878639a9949b8c13ff6",
+    "prompt": "n18_4.7pct_mimicraw_val_prompt_v6.md",
+    "prompt_sha256": "06f98465c503778fc0da328cdf0a38e73e38bc17fa7d8a843bd153446523d5ab",
+    "keys_sha256": {
+      "train": "9cfcb7eeafb1d4fe60e8b3c6bd5739dd606ee08882fc6249104979c2140c7ee0",
+      "validation": "d09e10940976c1851f0daec796826bcd01920778878f52b4d4ecabda18347b5f",
+      "test": "1d2445c86c661e5360fd29a1f058fb1b16e28536b5b0c6a80b3423d6c65b758c"
+    },
+    "historical_validation": "n18_mimicraw_4p7_val_seed666_v2",
+    "historical_test": "n18_mimicraw_4p7_test_seed666_v1"
+  },
+  "icu5000-1p6": {
+    "cohort": "icu5000",
+    "family": "mimic",
+    "tier": "1p6",
+    "dataset": "注入错误数据集/icu5000/icu_5000_v2_rawerror_test1.6pct_614M_mimicrawerror",
+    "view": "val_views/icu5000_mimicraw_16",
+    "dataset_manifest": "v2_rawerror_icu5000_final_report.json",
+    "dataset_manifest_sha256": "eed8dd7e19314bbc60ea4539b6ec33dbb518c0a4752d6370a25c56cf6dff43c7",
+    "evaluation_manifest": "icu_5000_v1.json",
+    "evaluation_manifest_sha256": "f2d7310e2a829715506dc937685928fb30f7532bbde534347fb291cd963119c1",
+    "prompt": "icu5000_1.6pct_mimicraw_val_prompt_v1.md",
+    "prompt_sha256": "c2185b4c16d7b957a536ed9329d19b26d0b025f3b5570a1622f621835cb537b9",
+    "keys_sha256": {
+      "train": "8a5462799356ed90e1a2c3bcf19d9eac2a6e18713dc44d118356848790285435",
+      "validation": "7b33755a43774b4e19b2f7b2e04ff537f90c02bc75c59b5249175db30235f0f8",
+      "test": "6642570e31cea5697f1b30d050408d01d4897c9b86244d14611707590b42a379"
+    },
+    "historical_validation": "icu5000_mimicraw_1p6_val_seed666_v1",
+    "historical_test": "icu5000_mimicraw_1p6_test_seed666_v1"
+  },
+  "icu5000-4p7": {
+    "cohort": "icu5000",
+    "family": "mimic",
+    "tier": "4p7",
+    "dataset": "注入错误数据集/icu5000/icu_5000_v2_rawerror_test4.7pct_614M_mimicrawerror",
+    "view": "val_views/icu5000_mimicraw_47",
+    "dataset_manifest": "v2_rawerror_icu5000_final_report.json",
+    "dataset_manifest_sha256": "a58f5deb8156e9816a3642b0de5aa20b41d0ffc92f833fb2756bee6802cfa4ca",
+    "evaluation_manifest": "icu_5000_v1.json",
+    "evaluation_manifest_sha256": "f2d7310e2a829715506dc937685928fb30f7532bbde534347fb291cd963119c1",
+    "prompt": "icu5000_4.7pct_mimicraw_val_prompt_v1.md",
+    "prompt_sha256": "26bb8189b16d0287b9bb72db6f0379810cf9b99b1f0764385f22bf96e6ef72f3",
+    "keys_sha256": {
+      "train": "8a5462799356ed90e1a2c3bcf19d9eac2a6e18713dc44d118356848790285435",
+      "validation": "7b33755a43774b4e19b2f7b2e04ff537f90c02bc75c59b5249175db30235f0f8",
+      "test": "6642570e31cea5697f1b30d050408d01d4897c9b86244d14611707590b42a379"
+    },
+    "historical_validation": "icu5000_mimicraw_4p7_val_seed666_v1",
+    "historical_test": "icu5000_mimicraw_4p7_test_seed666_v1"
+  },
+  "hospital-correction": {
+    "cohort": "hospital",
+    "family": "correction",
+    "tier": "correction",
+    "dataset": "correction/raha_hospital_curated10_val20_dense_v1",
+    "view": "correction/raha_hospital_curated10_val20_dense_v1",
+    "dataset_manifest": "split_manifest.json",
+    "dataset_manifest_sha256": "bc8eac13d5b679cfafd03b5fd27755c1daa21193974e390efd0683154f490f21",
+    "evaluation_manifest": "raha_correction_hospital_v1.json",
+    "evaluation_manifest_sha256": "7e4ba31b8f4bb18aa430d4056dabfdd6dc50b4e294c06f9ca5754251c435efb6",
+    "prompt": "hospital_correction_val_prompt_v1.md",
+    "prompt_sha256": "5ae363e0c562f34616527008a1024cc45f8f69fd287dbae8b7e50c1af501794d",
+    "keys_sha256": {
+      "train": "9876b64b5c07e044e5f515faa4feb422464ce5fafa51d6ee56c54d8728f45d15",
+      "validation": "e14c1554735d1d60497825be8e778b896a7611c2f8d8562abb5edaa50e33218b",
+      "test": "47f9ccfde3a433a4f4817bc159fd5f08969b27fafc8b72ff070ab3ee7270d1bd"
+    },
+    "historical_validation": "hospital_correction_val_seed666_v1",
+    "historical_test": "hospital_correction_test_seed666_v1"
+  },
+  "rayyan-correction": {
+    "cohort": "rayyan",
+    "family": "correction",
+    "tier": "correction",
+    "dataset": "correction/rayyan_curated10_val20_v1",
+    "view": "correction/rayyan_curated10_val20_v1",
+    "dataset_manifest": "split_manifest.json",
+    "dataset_manifest_sha256": "9180609d562196754bc8e8cd64eaa0eadfcc3b452082e6d21ca39652ae289de1",
+    "evaluation_manifest": "raha_correction_rayyan_v1.json",
+    "evaluation_manifest_sha256": "7d2c86b34441f54539fbb7a548f617f854f484659aa3a1446210d2944777b8db",
+    "prompt": "rayyan_correction_val_prompt_v1.md",
+    "prompt_sha256": "6522017acb810b0116e423b7d2a9c3d62aab9167c8b219285c91eef13cc6e204",
+    "keys_sha256": {
+      "train": "18e510450bdc28c27eb09d0fdd629d26efa32af8aef94c8f14e7b40347b52b88",
+      "validation": "c713d73062fa5acdf5fcd1e15afd53a0e6f9feee4b4bc7ed7f6b9f542deaa319",
+      "test": "d65a2d846dc9d63fb40884cdc8bcf8e227e7b9e73f6a189e015f9a21b565c9c2"
+    },
+    "historical_validation": "rayyan_correction_val_seed666_v1",
+    "historical_test": "rayyan_correction_test_seed666_v1"
+  },
+  "beers-correction": {
+    "cohort": "beers",
+    "family": "correction",
+    "tier": "correction",
+    "dataset": "correction/beers_curated10_val20_v1",
+    "view": "correction/beers_curated10_val20_v1",
+    "dataset_manifest": "split_manifest.json",
+    "dataset_manifest_sha256": "7f445353da1f3348192ce6ce28e1bfb93fab7a712ea783c9bf303d19fc767178",
+    "evaluation_manifest": "raha_correction_beers_v1.json",
+    "evaluation_manifest_sha256": "cffb8e9f4621cd72013214134fe8909e85b9aae71b9fad94c153d1c2a24be35c",
+    "prompt": "beers_correction_val_prompt_v1.md",
+    "prompt_sha256": "1007f5450d6ad8621749704c96951d5970cd9643441348ec841f896e46bb3a15",
+    "keys_sha256": {
+      "train": "7f3890403aabb5b79be4e82ce3f3cf5a76c8a092114832ad1057ddc3d5d20db5",
+      "validation": "6071e23b87abc5b3478dad1a1b08d390ed47c8bde7ff52aad7848531d8397049",
+      "test": "39d432dd2e5fc575fc9cc9908a628e120ddc6a40f4876b55059f5a4dce3fb9d4"
+    },
+    "historical_validation": "beers_correction_val_seed666_v1",
+    "historical_test": "beers_correction_test_seed666_v1"
+  },
+  "tax-correction": {
+    "cohort": "tax",
+    "family": "correction",
+    "tier": "correction",
+    "dataset": "correction/tax_curated10_val20_v1",
+    "view": "correction/tax_curated10_val20_v1",
+    "dataset_manifest": "split_manifest.json",
+    "dataset_manifest_sha256": "cb782c66d59c114dda1ac500bf5501839506fdc43656d0bfd1b0fb789335e54f",
+    "evaluation_manifest": "raha_correction_tax_v1.json",
+    "evaluation_manifest_sha256": "5273e7232ff8fe85e51f2b8044f79aea60414b7d00acb6c1d1722b35a46abc32",
+    "prompt": "tax_correction_val_prompt_v1.md",
+    "prompt_sha256": "37d2f80822642bb6075d15da2bcb052ebd3b5257caa0ed3b50defba2c181b15b",
+    "keys_sha256": {
+      "train": "597d947e145b5664ba5a79570a077bb4393881f3b6e4a12fcb8503325087e1a3",
+      "validation": "3c79dac60e581b35cf8ada2a9d35772e9bcce79cbd6c4724a59189dbbcaf3f6b",
+      "test": "a378de1b6fee47355cd3c8cffcb620eaf74567efbd5059ec5ff8ab1d497f8f87"
+    },
+    "historical_validation": "tax_correction_val_seed666_v1",
+    "historical_test": "tax_correction_test_seed666_v1"
+  }
+}

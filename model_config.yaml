@@ -1,0 +1,5 @@
+react_planner:
+  model: MiniMax-M3
+  base_url: https://api.minimaxi.com/v1
+  seed: 666
+  temperature: 0.0

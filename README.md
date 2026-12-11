@@ -1,0 +1,72 @@
+# Data Clean Agent
+
+在 macOS 终端运行数据清洗实验。Agent 从训练原始表与参考表开发可重放的清洗程序。宿主在隐藏的验证参考表上评分，保留最佳轮次，并独立重放后冻结程序。正式基准使用冻结程序执行一次测试。通用新数据流程把冻结程序应用到待清洗原始表。
+
+## 启动
+
+已验证环境为 Python 3.11、AgentScope 2.0.4.post1 和 macOS 自带的 `sandbox-exec`。本机可直接使用已有的 `py311agent2` 环境。
+
+```sh
+conda activate py311agent2
+cd /Users/mac/PycharmProjects/datacleanagent
+./dataclean benchmark list
+./dataclean newdata --help
+```
+
+重新安装第三方库时使用 `python -m pip install -r requirements.txt`。项目自有 Python 代码、提示词、评分配置、SQL 和技能均随目录交付。可以把整个目录移到另一处，然后通过其绝对路径运行 `dataclean`。基准数据位置由 `--datasets-root` 指定。
+
+## 三种任务
+
+| 任务 | 配置 | 终端入口与结果 |
+| --- | --- | --- |
+| MIMIC 复现 | K29、I48、N18、ICU5000，各 1.6% 和 4.7% | `benchmark run`，输出验证最佳分、冻结重放分、测试综合分、七组错误级指标和原生错误格字符串修复率 |
+| 单表错误校正 | Hospital、Rayyan、Beers、Tax | `benchmark run`，在各自的 `correction` 切分上执行冻结重放，输出综合分和错误级检测、修复指标 |
+| 新数据清洗 | 错误校正、综合清洗两套模板 | `newdata inspect/register/validate/apply`，用训练和验证各一对 raw/reference 学习和验证，最后向 `test/raw` 应用冻结规则并交付结果 |
+
+从已有的外部数据目录检查 12 项配置。下面的检查只访问本机文件。
+
+```sh
+DATASETS="/Users/mac/PycharmProjects/v2_clean/datasets"
+./dataclean benchmark check all --datasets-root "$DATASETS"
+```
+
+K29 两档需要只含公开开发材料的独立视图。本机若提示这两档缺少 train/validation 视图，各准备一次。这一步把公开材料写在指定数据根下，原数据集留在既有位置。
+
+```sh
+./dataclean benchmark prepare-view k29-1p6 --datasets-root "$DATASETS"
+./dataclean benchmark prepare-view k29-4p7 --datasets-root "$DATASETS"
+```
+
+准备好后，按自己的顺序启动单项。例如运行 I48 1.6% 并指定输出位置：
+
+```sh
+./dataclean benchmark run i48-1p6 --datasets-root "$DATASETS" \
+  --runs-dir "$HOME/dataclean-runs" --suffix tools01
+```
+
+同一后缀对应的实验目录只使用一次。`validation/host/run_report.json` 记录最佳分、冻结重放分，以及已完成验证轮次的工具和技能使用次数。`test/host/` 保存本次冻结快照对应的测试报告、结果包和 `error_metrics/`。各基准的历史提示词指纹、切分与评分口径见 [基准操作说明](benchmarks/README.md)。新数据登记、联合键和仅凭目标原始表应用冻结程序的例子见 [新数据终端说明](newdata/README.md)。
+
+## 模型、工具与技能
+
+公开设置在 `model_config.yaml`，默认使用 MiniMax-M3、OpenAI 兼容接口、温度 0 和种子 666。本机密钥单独存入 `model_config.local.yaml` 的 `react_planner.api_keys` 列表。该文件权限应为 `0600`，已列入 Git 忽略清单。也可通过 `DCA_MODEL_CONFIG` 指向其他独立私有 YAML，或通过 `OPENAI_API_KEYS_JSON`（JSON 字符串数组）、`OPENAI_API_BASE` 和 `MODEL_NAME` 指定当次模型。两把密钥按配置顺序用于同一模型，遇到可切换的接口错误时进行轮换。
+
+每项基准保留原任务提示词。新版本的工具和技能由 Agent 自主选用。
+
+- 常驻工具有 Read、Write、Edit、Glob、Grep、Bash，以及 TaskCreate、TaskGet、TaskList、TaskUpdate。任务工具可在普通运行中直接调用。
+- `literature` 工具组提供 20 个本地工具，Agent 用 `reset_tools` 按需激活。4 项复用上游组件，16 项为项目自实现。代码、SQL、出处与许可证位于 [lib/literature_vendor](lib/literature_vendor/)。
+- 四份 [通用清洗技能](skills/) 分别处理表内错误、跨表一致性、实体对齐和任务相关错误。AgentScope 通过 LocalSkillLoader 发现它们，Agent 用 Skill 获取正文。每次 MIMIC 复现实验从当前任务的训练数据开发 pipeline。
+
+宿主在验证中记录 prompt 和技能指纹、每轮评分和回滚。运行中途出现模型请求问题时，运行时先按可恢复错误处理。如果终端 worker 最终失败，只有已评分的最佳快照通过独立重放后，基准才可继续测试。
+
+## 离线验收
+
+安装 `pytest` 后，可用小型合成表和回环模型验证三个入口、真实 macOS 沙箱、评分与最终产物。命令可在正常的本机终端执行。
+
+```sh
+DCA_LIVE_SANDBOX_TEST=1 python -m pytest -q
+```
+
+
+## R-GCN 图检测与联合清洗
+
+终端子命令 `dataclean graph` 使用本项目的 Agent、四个清洗技能与工具组。图检测器由宿主在每轮验证开始时运行。K29 的提示词、资产路径、冻结预检和评分说明见 [K29 联合清洗实验](examples/k29_graph/README.md)。
