@@ -68,11 +68,21 @@ def _read_pseudo_cells(path: Path) -> list[ReviewedCell]:
     return cells
 
 
+def _verify_views(views, raw, repaired, pseudo):
+    """Bind the active evidence to the exact data the optimizer will read."""
+    from workflow.graph_replay import tree_sha256
+    if (not raw or tree_sha256(Path(raw)) != views["raw"]
+            or _sha256(Path(pseudo)) != views["pseudo"]
+            or (views["repaired"] is not None and tree_sha256(Path(repaired)) != views["repaired"])):
+        raise CellRuntimeError("adaptation inputs differ from the verified evidence")
+
+
 def run_adaptation(
     *, parent_bundle: str | Path, source_graph_dir: str | Path,
     source_supervision_dir: str | Path, source_embedding_dir: str | Path,
     target_raw_dir: str | Path, pseudo_cells: str | Path, output_dir: str | Path,
     original_raw_dir: str | Path | None = None,
+    expected_views: dict[str, str | None] | None = None,
     embedding_backend: EmbeddingBackend | None = None, device: str = "cpu", epochs: int = 2,
     learning_rate: float = 3e-5, batch_size: int = 64, pseudo_weight: float = 0.25, seed: int = 666, embedding_model_dir: str | Path | None = None,
 ) -> dict[str, Any]:
@@ -80,6 +90,8 @@ def run_adaptation(
         raise CellRuntimeError("invalid adaptation optimizer configuration")
     root = Path(parent_bundle).expanduser().resolve()
     bundle, model = load_model_bundle(root, device=device)
+    if expected_views is not None:
+        _verify_views(expected_views, original_raw_dir, target_raw_dir, pseudo_cells)
     cells = _read_pseudo_cells(Path(pseudo_cells))
     view_names = np.asarray([cell.view for cell in cells], dtype="U8")
     target_labels = np.asarray([cell.label for cell in cells], dtype=np.float32)
@@ -87,6 +99,8 @@ def run_adaptation(
     counts = {"raw_error": int(np.count_nonzero(raw_mask & (target_labels == 1))),
               "raw_clean": int(np.count_nonzero(raw_mask & (target_labels == 0))),
               "repaired_clean": int(np.count_nonzero(view_names == "repaired"))}
+    if expected_views is not None and bool(counts["repaired_clean"]) != bool(expected_views["repaired"]):
+        raise CellRuntimeError("active labels do not match the verified repair view")
     if not cells:
         return {"status": "SKIPPED_NO_PSEUDO", "model_bundle": str(root), "model_sha256": bundle["files"]["weights.pt"], "pseudo_count": 0, "pseudo_label_counts": counts}
     if raw_mask.any() and original_raw_dir is None:
@@ -178,7 +192,7 @@ def run_adaptation(
     exported = _save_bundle(output / "model_bundle", child_bundle, model.state_dict(), np.load(root / "relation_embeddings.npy", mmap_mode="r"))
     report = {**exported, "source_training_folds": [0, 1, 2], "source_training_count": int(len(source_indices)),
               "source_positive_count": int((source_labels == 1).sum()), "source_negative_count": int((source_labels == 0).sum()),
-              "pseudo_count": len(cells), "pseudo_label_counts": counts,
+              "verified_views": expected_views, "pseudo_count": len(cells), "pseudo_label_counts": counts,
               "source_replay_neighborhood": "provided_source_graph", "optimizer_reinitialized": True, "losses": losses,
               "optimizer_steps": steps, "learning_rate": learning_rate, "pseudo_weight": pseudo_weight,
               "parent_model_sha256": bundle["files"]["weights.pt"], "threshold": bundle["threshold"],

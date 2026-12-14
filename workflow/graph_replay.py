@@ -30,7 +30,7 @@ class GraphSubmission:
 
 def _code_file(root: Path, name: str) -> Path:
     relative = Path(name)
-    if relative.is_absolute() or ".." in relative.parts or any(part.startswith(".") for part in relative.parts):
+    if relative.parts[:1] == ("inputs",) or relative.is_absolute() or ".." in relative.parts or any(part.startswith(".") for part in relative.parts):
         raise ValueError("code file must be a plain relative path")
     path = root / relative
     if path.is_symlink() or any(p.is_symlink() for p in path.parents if p != root and root in p.parents):
@@ -48,6 +48,8 @@ def load_graph_submission(workdir: Path) -> GraphSubmission:
     if path.is_symlink():
         raise ValueError("submission symlink is forbidden")
     data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("submission must be an object")
     files = data.get("code_files")
     version = data.get("schema_version")
     if type(version) is not int or version not in (1, 2) or not isinstance(files, list) or not files or not all(isinstance(f, str) for f in files):
@@ -58,7 +60,9 @@ def load_graph_submission(workdir: Path) -> GraphSubmission:
         _code_file(root, name)
     stages = []
     for stage in ("repair", "convert"):
-        argv = (data.get(stage) or {}).get("argv")
+        if not isinstance(data.get(stage), dict):
+            raise ValueError("each stage must be an object")
+        argv = data[stage].get("argv")
         if not isinstance(argv, list) or len(argv) < 2 or not all(isinstance(a, str) and a for a in argv):
             raise ValueError("each stage must declare argv")
         if argv[0] not in {"python", "python3", "{python}"} or argv[1] not in files or not argv[1].endswith(".py"):

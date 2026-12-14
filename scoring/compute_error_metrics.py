@@ -882,6 +882,7 @@ if __name__ == '__main__':
     ap.add_argument("--cache-dir", required=True, help="本次评分专用的 SQLite 缓存目录")
     ap.add_argument("--ds-key", required=True, help="cache 命名空间")
     ap.add_argument("--split", default="test")
+    ap.add_argument("--modification-log", type=Path, help="可选的宿主侧参考列日志，保留原始日志")
     ap.add_argument("--out", required=True, help="输出 json")
     ap.add_argument("--no-recover-clean-key", action="store_true",
                     help="退回旧口径（不还原干净 key），与历史 A/B/C/D 对齐")
@@ -902,6 +903,6 @@ if __name__ == '__main__':
     DS_KEY = a.ds_key
     SPLIT = a.split
     OUT_JSON = Path(a.out)
-    LOG = DS / SPLIT / "modification_log.csv"
+    LOG = a.modification_log or DS / SPLIT / "modification_log.csv"
     RAW = DS / SPLIT / "raw"
     main()

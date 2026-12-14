@@ -30,10 +30,17 @@ class ValidationDetectionCache:
         # An arbitrary injected encoder can be stateful; do not memoize its calls.
         encoder = inference.get("embedding_model_dir")
         if encoder is None or inference.get("embedding_backend") is not None:
-            return run_detection(**kwargs)
+            identity = {"raw_root": str(Path(raw_dir).resolve()), "raw_sha256": tree_sha256(raw_dir),
+                        "model_bundle_sha256": tree_sha256(model_bundle)}
+            result = run_detection(**kwargs)
+            path = Path(result["predictions"])
+            if path != output / "predictions.csv":
+                raise ValueError("unexpected detection file")
+            return {**result, "detection_identity": identity, "cache_hit": False,
+                    "predictions_sha256": _prediction_hash(path)}
         from graph.embedding import _directory_artifact_identity
         identity = {
-            "raw_sha256": tree_sha256(raw_dir), "model_bundle_sha256": tree_sha256(model_bundle),
+            "raw_root": str(Path(raw_dir).resolve()), "raw_sha256": tree_sha256(raw_dir), "model_bundle_sha256": tree_sha256(model_bundle),
             "encoder_artifact_sha256": _directory_artifact_identity(encoder)[0],
             "device": inference["device"], "seed": inference["seed"], "batch_size": inference["batch_size"],
         }

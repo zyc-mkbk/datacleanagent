@@ -5,6 +5,7 @@ import json
 import os
 import signal
 import sys
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TextIO
@@ -118,6 +119,8 @@ class JsonlWorkerClient:
         startup_timeout: float = 60.0,
         shutdown_timeout: float = 5.0,
         stream_limit: int | None = None,
+        train_self_check: Callable[[], Awaitable[dict[str, Any]]] | None = None,
+        train_self_check_timeout: float | None = None,
     ) -> None:
         self.command = list(command)
         self.cwd = Path(cwd).resolve()
@@ -126,6 +129,9 @@ class JsonlWorkerClient:
         self.startup_timeout = startup_timeout
         self.shutdown_timeout = shutdown_timeout
         self.stream_limit = stream_limit
+        self.train_self_check = train_self_check
+        self.train_self_check_timeout = train_self_check_timeout
+        self._checking: asyncio.Future[dict[str, Any]] | None = None
         self.process: asyncio.subprocess.Process | None = None
         self._request_id = 0
         self._lock = asyncio.Lock()
@@ -135,11 +141,15 @@ class JsonlWorkerClient:
     async def start(self) -> None:
         if self.process is not None:
             return
+        environment = dict(os.environ if self.env is None else self.env)
+        environment.pop("DCA_TRAIN_SELF_CHECK", None)
+        if self.train_self_check is not None:
+            environment["DCA_TRAIN_SELF_CHECK"] = "1"
         self.process = await asyncio.create_subprocess_exec(
             *self.command,
             **({"limit": self.stream_limit} if self.stream_limit is not None else {}),
             cwd=str(self.cwd),
-            env=self.env,
+            env=environment,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
@@ -160,9 +170,20 @@ class JsonlWorkerClient:
             message = {"id": request_id, "command": command, **payload}
             self.process.stdin.write((json.dumps(message, ensure_ascii=False) + "\n").encode())
             await self.process.stdin.drain()
-            response = await self._read_message()
-            if response.get("id") != request_id:
-                raise RuntimeError(f"Data Clean Agent worker response id mismatch: {response}")
+            sequence = 0
+            while True:
+                response = await self._read_message()
+                if type(response.get("id")) is not int or response["id"] != request_id:
+                    raise RuntimeError("Data Clean Agent worker response id mismatch")
+                if "event" not in response:
+                    break
+                sequence += 1
+                if (command != "run_turn" or self.train_self_check is None
+                        or type(response.get("check_id")) is not int
+                        or response != {"event": "train_self_check", "id": request_id, "check_id": sequence}):
+                    raise RuntimeError("Unexpected or out-of-order worker event")
+                # The outer turn owns _lock. Reply directly, never re-enter request().
+                await self._answer_check(self.process.stdin, request_id, sequence)
             if response.get("error"):
                 error = response["error"]
                 raise RuntimeError(
@@ -172,6 +193,25 @@ class JsonlWorkerClient:
             if not isinstance(result, dict):
                 raise RuntimeError(f"Data Clean Agent worker returned an invalid result: {response}")
             return result
+
+    async def _answer_check(self, writer: asyncio.StreamWriter, turn: int, sequence: int) -> None:
+        assert self.train_self_check is not None
+        try:
+            self._checking = asyncio.ensure_future(self.train_self_check())
+            feedback = await asyncio.wait_for(self._checking, self.train_self_check_timeout)
+            if not isinstance(feedback, dict):
+                raise TypeError("invalid Train feedback")
+            json.dumps(feedback, allow_nan=False)
+        except asyncio.TimeoutError:
+            feedback = {"status": "TIMEOUT", "error": "Train 自检超时，请检查程序耗时。"}
+        except Exception:
+            # Raw exceptions may include patient data, secrets or private host paths.
+            feedback = {"status": "ERROR", "error": "Train 自检失败，请检查声明文件和执行入口。"}
+        finally:
+            self._checking = None
+        reply = {"event": "train_self_check_result", "id": turn, "check_id": sequence, "result": feedback}
+        writer.write((json.dumps(reply, ensure_ascii=False, allow_nan=False) + "\n").encode())
+        await writer.drain()
 
     async def run_turn(self, prompt: str) -> dict[str, Any]:
         return await self.request("run_turn", prompt=prompt)
@@ -203,6 +243,8 @@ class JsonlWorkerClient:
 
     async def interrupt(self, *, force: bool = False) -> None:
         async with self._shutdown_lock:
+            if self._checking is not None:
+                self._checking.cancel()
             process = self.process
             if process is None:
                 return

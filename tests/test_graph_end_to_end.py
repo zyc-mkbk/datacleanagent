@@ -6,6 +6,7 @@ import csv
 from dataclasses import asdict
 import hashlib
 import json
+import os
 from pathlib import Path
 import sys
 from textwrap import dedent
@@ -32,7 +33,7 @@ def read_json(path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def make_source(tmp):
+def make_source(tmp, schema=None):
     """Create a one-layer local Qwen3 and a two-layer strict R-GCN with source supervision."""
     import numpy as np
     import torch
@@ -58,7 +59,8 @@ def make_source(tmp):
                                      head_dim=8, max_position_embeddings=128, pad_token_id=0))
     encoder.save_pretrained(qwen)
     raw, graph, labels, embeddings = (tmp / n for n in ("source_raw", "graph", "labels", "embeddings"))
-    write_csv(raw / "table.csv", ["value"], [[x] for x in ["good", "bad"] * 5])
+    for table, headers in (schema or {"table.csv": ["value"]}).items():
+        write_csv(raw / table, headers, [[x] * len(headers) for x in ["good", "bad"] * 5])
     build_graph(raw, graph)
     backend = Qwen3EmbeddingBackend(str(qwen), device="cpu", max_length=64)
     build_embeddings(graph, embeddings, backend, max_length=64)
@@ -72,7 +74,7 @@ def make_source(tmp):
         "status": "SUCCESS", "training_observation_count": 10, "dirty_training_count": 5,
         "clean_training_count": 5, "relation_ids_sha256": hashlib.sha256(relations.read_bytes()).hexdigest(),
     }))
-    model = CellRGCN(1024, 8, len(read_json(relations)), 1, strict_rows=True, layer_count=2,
+    model = CellRGCN(1024, 8, len(read_json(relations)), len(schema or {"table"}), strict_rows=True, layer_count=2,
                      basis_count=2, dropout=0)
     torch.save({"model": model.state_dict(), "validation_threshold": 0.5,
                 "config": {"model_type": "strict_rgcn", "rgcn_layers": 2, "hidden_dim": 8,
@@ -129,7 +131,7 @@ class ScriptedWorker:
         }))
 
 
-def test_local_qwen_two_round_adaptation_preflight_and_one_shot_test(tmp_path, monkeypatch):
+def test_unverified_reviews_do_not_train_preflight_and_one_shot_test(tmp_path, monkeypatch):
     pytest.importorskip("torch")
     pytest.importorskip("transformers")
     from agent.graph_val_runner import GraphValConfig, GraphValidationRunner
@@ -179,9 +181,9 @@ def test_local_qwen_two_round_adaptation_preflight_and_one_shot_test(tmp_path, m
     feedback = sorted((val / "host/public_feedback").glob("round_*.json"))
     assert len(feedback) == 2 and all(read_json(path)["train_passed"] for path in feedback)
     assert second["val_score"] > first["val_score"]
-    assert first["model_before_sha256"] != first["model_after_sha256"] == second["model_before_sha256"]
+    assert first["model_before_sha256"] == first["model_after_sha256"] == second["model_before_sha256"]
     assert report["model_sha256"] == second["model_before_sha256"]
-    assert second["pseudo_label_counts"] == {"raw_error": 2, "raw_clean": 1, "repaired_clean": 2}
+    assert second["pseudo_label_counts"] == {"raw_error": 0, "raw_clean": 0, "repaired_clean": 0}
     assert (config.model_bundle / "weights.pt").read_bytes() == original
     for directory in ("detection", "train_detection"):
         hit = read_json(val / "host/final_replay" / directory / "detection_report.json")
@@ -203,3 +205,249 @@ def test_local_qwen_two_round_adaptation_preflight_and_one_shot_test(tmp_path, m
         asyncio.run(execute(args))
     assert (test_host / "test_started.json").read_bytes() == started
     assert read_json(test_host / "run_report.json")["test_execution_count"] == 1
+
+
+class TwelveTableWorker(ScriptedWorker):
+    """Use a different proposed repair on each submission, with no private input."""
+    async def run_turn(self, prompt):
+        await super().run_turn(prompt)
+        train = self.workdir / "inputs/train/predictions.csv"
+        val = self.workdir / "inputs/validation/predictions.csv"
+        assert train.read_bytes() != val.read_bytes()
+        assert "train_self_check()" in prompt and "inputs/validation/predictions.csv" in prompt
+        assert not (self.workdir / "inputs/predictions.csv").exists()
+        train.write_text("changed by worker")
+        val.write_text("changed by worker")
+        repair = dedent("""
+            import csv, os, pathlib, shutil, sys
+            raw, predictions, target = map(pathlib.Path, sys.argv[1:])
+            with predictions.open() as f:
+                flags = list(csv.DictReader(f))
+            shutil.copytree(raw, target)
+            with (raw / "icu/chartevents.csv").open() as f:
+                values = list(csv.DictReader(f))
+            assert sum(p["table"] == "icu/chartevents" and p["column"] == "charttime" for p in flags) == len(values)
+            with (raw / "hosp/admissions.csv").open() as f:
+                admissions = {r["hadm_id"]: r["subject_id"] for r in csv.DictReader(f)}
+            with (raw / "icu/icustays.csv").open() as f:
+                stays = {r["stay_id"]: (r["hadm_id"],r["subject_id"]) for r in csv.DictReader(f)}
+            with open(os.environ["GRAPH_REVIEW_PATH"], "w", newline="") as f:
+                writer = csv.writer(f)
+                writer.writerow(["table","raw_row_index","column","decision","original_value","repaired_value","repair_confirmed"])
+                for index, row in enumerate(values, 1):
+                    owner = admissions[row["hadm_id"]]
+                    assert stays[row["stay_id"]] == (row["hadm_id"], owner)
+                    old = row["subject_id"]
+                    writer.writerow(["icu/chartevents",index,"subject_id","error" if owner != old else "clean",
+                                     old,owner,int(owner != old)])
+                    row["subject_id"] = owner
+                    value = row["charttime"]
+                    if index <= LIMIT:
+                        writer.writerow(["icu/chartevents",index,"charttime","error",value,value,0])
+            with (target / "icu/chartevents.csv").open("w", newline="") as f:
+                rows = csv.DictWriter(f, list(values[0]))
+                rows.writeheader()
+                rows.writerows(values)
+        """).replace("LIMIT", str(min(self.round, 2)))
+        (self.workdir / "repair.py").write_text(repair)
+        converter = dedent("""
+            import csv, json, pathlib, sys
+            raw, target = map(pathlib.Path, sys.argv[1:])
+            columns = json.loads(pathlib.Path("columns.json").read_text())
+            renames = {"admissions.csv":"hosp/admissions.csv", "demographics.csv":"hosp/patients.csv",
+                       "diagnoses.csv":"hosp/diagnoses_icd.csv"}
+            for name, header in columns.items():
+                if name == "admissions.csv" and MODE == "missing":
+                    continue
+                path = target / name
+                path.parent.mkdir(exist_ok=True, parents=True)
+                with path.open("w", newline="") as f:
+                    writer = csv.writer(f)
+                    writer.writerow(header[::-1] if name == "admissions.csv" and MODE == "order" else header)
+                    with (raw / renames.get(name, name)).open() as src:
+                        rows = csv.reader(src)
+                        next(rows)
+                        writer.writerows(rows)
+        """)
+        submission = self.workdir / "graph_submission.json"
+        data = read_json(submission)
+        data["code_files"].append("columns.json")
+        submission.write_text(json.dumps(data))
+        (self.workdir / "columns.json").write_text(json.dumps(self.columns))
+        script = self.workdir / "convert.py"
+        if self.round == 1:
+            for mode in ("missing", "order", "content"):
+                script.write_text(converter.replace("MODE", repr(mode)))
+                feedback = await self.runner._self_check()
+                assert "validation" not in json.dumps(feedback)
+                assert feedback["train_passed"] == (mode == "content"), feedback
+                assert self.runner.selection.rounds == self.runner.selection.stale == 0
+            assert feedback["train_score"] < 1 and len(feedback["files"]) == 12
+            assert not list(self.runner.host.glob("rounds/*/validation"))
+        script.write_text(converter.replace("MODE", repr("submit")))
+        return {"tool_calls": 3 if self.round == 1 else 0}
+
+
+def test_twelve_tables_real_two_fits_from_seed_and_selfcheck(tmp_path, monkeypatch):
+    import zipfile
+    pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    from agent.graph_val_runner import GraphValConfig, GraphValidationRunner
+    from graph.__main__ import execute
+    root = Path(__file__).resolve().parents[1]
+    manifest = root / "evaluation_manifests/k29_gastritis_duodenitis_v3_1.json"
+    columns = {name: [*info["key_columns"], "detail"] for name, info in read_json(manifest)["files"].items()}
+    columns["admissions.csv"].append("subject_id")
+    columns["icu/icustays.csv"].extend(["subject_id", "hadm_id"])
+    from benchmarks.profiles import PROFILES, digest
+    profile = dict(PROFILES["k29-1p6"], keys_sha256={})
+    monkeypatch.setitem(PROFILES, "k29-1p6", profile)
+    dirty, clean = tmp_path / "dirty", tmp_path / "clean"
+    names = {"admissions.csv": "hosp/admissions.csv", "diagnoses.csv": "hosp/diagnoses_icd.csv",
+             "demographics.csv": "hosp/patients.csv"}
+    schema = {names.get(name, name): header for name, header in columns.items()}
+    for split, count in (("train", 2), ("validation", 3), ("test", 4)):
+        values = [f"202{index}-02-31 00:00:00" for index in range(count)]
+        other = clean / ("val" if split == "validation" else split)
+        for folder in (dirty / split, other):
+            write_csv(folder / "keys.csv", ["hadm_id"], [[str(count)]])
+        profile["keys_sha256"][split] = digest(dirty / split / "keys.csv")
+        location = dict(raw_file="icu/chartevents.csv", raw_row_index=0, column="valuenum", source_error_id="demo")
+        injected = dict(**location, operation="cell_update", clean_value="120", dirty_value="700",
+                        error_subtype="mimic_native_synthetic")
+        native = dict(**location, split=split, raw_dirty_value="700", repaired_value="120",
+                      detection_mode="T2_impossible", also_had_injection="yes")
+        misplaced = dict(injected, column="subject_id", source_error_id="synthetic-link", clean_value="1",
+                         dirty_value="9", error_subtype="synthetic")
+        write_csv(dirty / split / "modification_log.csv", list(injected),
+                  [list(injected.values()), list(misplaced.values())])
+        write_csv(dirty / split / "mimic_native_error_log.csv", list(native), [list(native.values())])
+        for name, header in columns.items():
+            filename = names.get(name, name)
+            rows = [[v if k == "charttime" else str(i) for k in header] for i, v in enumerate(values, 1)]
+            if name == "icu/chartevents.csv":
+                rows[0][header.index("subject_id")] = "9"
+                rows[0][header.index("valuenum")] = "700"
+            write_csv(dirty / split / "raw" / filename, header, rows)
+            if name == "icu/chartevents.csv":
+                rows[0][header.index("subject_id")] = "1"
+                rows[0][header.index("valuenum")] = "100"
+            write_csv(other / "raw" / filename, header, rows)
+            if name == "admissions.csv":
+                rows[0][-1] = "synthetic-residual"
+            if name == "icu/chartevents.csv":
+                rows[0][header.index("valuenum")] = "120"
+            write_csv(dirty / split / "reference" / name, header, rows)
+    capacity = dirty / profile["dataset_manifest"]
+    counts = {"total_cells": 4 * sum(map(len, schema.values())), "total_rows": 4 * len(schema)}
+    capacity.write_text(json.dumps({"name": dirty.name, "splits": {"test": counts}}))
+    profile["dataset_manifest_sha256"] = digest(capacity)
+    val = tmp_path / "experiment/val"
+    config = GraphValConfig(project_root=root, experiment_dir=val, train_raw=dirty / "train/raw",
+        train_reference=dirty / "train/reference", validation_raw=dirty / "validation/raw",
+        validation_gold=dirty / "validation/reference", evaluation_manifest=manifest,
+        max_rounds=3, batch_size=8, benchmark_profile="k29-1p6", **make_source(tmp_path, schema))
+    seed = hashlib.sha256((config.model_bundle / "weights.pt").read_bytes()).hexdigest()
+    def scripted(runner):
+        worker = TwelveTableWorker(runner.workdir)
+        worker.runner, worker.columns = runner, columns
+        return worker
+    monkeypatch.setattr(GraphValidationRunner, "_create_worker", scripted)
+    config_path, prompt = tmp_path / "config.json", tmp_path / "prompt.txt"
+    config_path.write_text(json.dumps(asdict(config), default=str))
+    prompt.write_text("Only synthetic rows")
+    args = SimpleNamespace(config=config_path, prompt_file=prompt, stage="run", test_raw=dirty / "test/raw",
+        test_gold=dirty / "test/reference", clean_root=clean, capacity_report=capacity,
+        replay_timeout=120, scoring_timeout=120)
+    assert asyncio.run(execute(args)) == 0
+    rounds = sorted((val / "host/rounds").glob("round_*"))
+    records = [read_json(path / "round.json") for path in rounds]
+    assert [r["self_checks"] for r in records] == [3, 0, 0]
+    assert [r["stale"] for r in records] == [0, 1, 2]
+    assert [r["pseudo_count"] for r in records] == [5, 6, 6]
+    assert records[1]["pseudo_label_counts"] == {"raw_error": 3, "raw_clean": 2, "repaired_clean": 1}
+    assert records[0]["code_sha256"] != read_json(rounds[0] / "self_checks/check_0003.json")["code_sha256"]
+    assert records[0]["evidence_digest"] != records[1]["evidence_digest"] == records[2]["evidence_digest"]
+    assert records[2]["adaptation_status"] in {"UNCHANGED", "REUSED"}
+    assert not (rounds[2] / "adapted_model").exists()
+    for path, record in zip(rounds[:2], records):
+        assert record["adaptation_status"] == "SUCCESS", record
+        fit = read_json(path / "adapted_model/adaptation_report.json")
+        assert fit["parent_model_sha256"] == seed != fit["model_sha256"]
+        assert fit["verified_views"]["repaired"] and fit["verified_views"]["raw"] != fit["verified_views"]["repaired"]
+        assert fit["optimizer_steps"] > 0 and len(fit["losses"]) == 2
+        assert all(0 <= v < float("inf") for v in fit["losses"])
+        for split in ("detection", "train_detection"):
+            assert read_json(path / "candidate" / split / "detection_report.json")["model_sha256"] == fit["model_sha256"]
+    assert hashlib.sha256((config.model_bundle / "weights.pt").read_bytes()).hexdigest() == seed
+    final = read_json(val / "host/run_report.json")
+    assert final["model_sha256"] == seed and final["selected_code_round"] == 1
+    assert final["reproducible_score"] == final["best_score"] < 1
+    test = val.parent / "test/host"
+    assert read_json(test / "run_report.json")["test_execution_count"] == 1
+    summary = read_json(test / "joint_report.json")
+    assert len(summary["historical"]) == 7 and summary["test_execution_count"] == 1
+    args.stage = "rescore"
+    assert asyncio.run(execute(args)) == 0
+    assert read_json(test / "joint_report.json") == summary
+    assert read_json(test / "run_report.json")["test_execution_count"] == 1
+    package = test / "test_result_package"
+    assert {p.relative_to(package).as_posix() for p in package.rglob("*.csv")} == set(columns)
+    with zipfile.ZipFile(package / "graph_detection.zip") as archive:
+        assert {"combined_predictions.csv", "summary.json"} <= set(archive.namelist())
+
+
+@pytest.mark.skipif(os.environ.get("DCA_LIVE_SANDBOX_TEST") != "1",
+                    reason="requires a local loopback model and real sandboxed AgentScope Worker")
+def test_fixed_graph_worker_selfcheck_then_changed_submission(tmp_path, monkeypatch):
+    import shlex
+    import threading
+    from test_benchmark_end_to_end import loopback_model
+    from agent.graph_val_runner import GraphValConfig, GraphValidationRunner
+    pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    root = Path(__file__).resolve().parents[1]
+    for split in ("train", "validation"):
+        write_csv(tmp_path / split / "raw/table.csv", ["value"], [["bad"]])
+        write_csv(tmp_path / split / "reference/table.csv", ["value"], [["fixed"]])
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({"schema_version": 1, "files": {"table.csv": {"key_columns": ["value"]}}}))
+    val = tmp_path / "val"
+    cfg = GraphValConfig(project_root=root, experiment_dir=val, train_raw=tmp_path / "train/raw",
+        train_reference=tmp_path / "train/reference", validation_raw=tmp_path / "validation/raw",
+        validation_gold=tmp_path / "validation/reference", evaluation_manifest=manifest,
+        max_rounds=2, patience=1, max_iters=10, adaptation_enabled=False, **make_source(tmp_path))
+    draft = tmp_path / "synthetic-program"
+    draft.mkdir()
+    asyncio.run(ScriptedWorker(draft).run_turn("synthetic"))
+    def write(path):
+        return "printf '%s' " + shlex.quote(path.read_text()) + " > " + shlex.quote(path.name)
+    create = "set -eu\ntest -s inputs/train/predictions.csv\ntest -s inputs/validation/predictions.csv\n"
+    create += "\n".join(write(f) for f in sorted(draft.iterdir()))
+    steps = [("Bash", {"command": create}), ("train_self_check", {}),
+             ("Bash", {"command": "printf 'raise ValueError()' > convert.py"}), None,
+             ("Bash", {"command": write(draft / "convert.py")}), ("train_self_check", {})]
+    requests = []
+    with loopback_model("", requests, steps=steps) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            monkeypatch.setenv("DCA_CUSTOM_MODEL", "1")
+            monkeypatch.setenv("DCA_SKIP_LOCAL_MODEL_CONFIG", "1")
+            monkeypatch.setenv("OPENAI_API_KEYS_JSON", '["fixture-only"]')
+            monkeypatch.setenv("MODEL_NAME", "fixture-model")
+            monkeypatch.setenv("OPENAI_API_BASE", f"http://127.0.0.1:{server.server_port}/v1")
+            result = asyncio.run(GraphValidationRunner(cfg).run("Synthetic example only"))
+        finally:
+            server.shutdown()
+            thread.join(timeout=3)
+    assert len(requests) == 7
+    assert result["rounds"] == result["selected_code_round"] == 2
+    assert result["best_score"] == 1
+    assert str(cfg.validation_gold) not in json.dumps(requests)
+    first, second = [read_json(p) for p in sorted((val / "host/rounds").glob("*/round.json"))]
+    assert first["pipeline_status"] == "INVALID" and first["stale"] == 0
+    assert second["adaptation_status"] == "DISABLED"
+    for r in [first, second]:
+        assert r["self_checks"] == 1 and r["agent"]["completed_tools"]["train_self_check"] == 1
+        assert read_json(val / f"host/rounds/round_{r['round']:04d}/self_checks/check_0001.json")["result"]["train_passed"]

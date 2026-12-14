@@ -55,7 +55,9 @@ async def execute(args):
     # All three stages use distinct, fixed run directories.
     if val in (preflight, test):
         raise ValueError("validation directory overlaps preflight or test")
-    if args.stage in ("run", "test"):
+    if args.stage in ("run", "test") and test.exists() and any(test.iterdir()):
+        raise ValueError("experiment directory must be new and empty; use graph rescore for retained results")
+    if args.stage in ("run", "test", "rescore"):
         visible = sandbox_visible_recursive_roots(
             cfg.train_raw, cfg.train_reference, cfg.validation_raw, project / "skills",
             val, preflight, test, include_shell_state=True,
@@ -78,52 +80,83 @@ async def execute(args):
         print(json.dumps({"phase": "preflight", "status": result.status}), flush=True)
         if result.status != "SUCCESS":
             return 1
-    if args.stage in ("run", "test"):
+    if args.stage not in ("run", "test", "rescore"):
+        return 0
+    reports = None
+    origin = json.loads((val / "host/run_manifest.json").read_text(encoding="utf-8"))
+    profile = origin.get("configuration", {}).get("benchmark_profile", "")
+    if profile != cfg.benchmark_profile:
+        raise ValueError("配置中的 benchmark_profile 与本次 Val 不一致")
+    if profile or args.stage == "rescore":
+        from scoring.graph_reporting import GraphReports
+        reports = GraphReports(cfg, args)
+
+    harness = TestHarness(
+        TestHarnessConfig(project, val, preflight / "host/preflight_attestation.json", test,
+                          args.test_raw, args.test_gold, cfg.evaluation_manifest,
+                          getattr(args, "replay_timeout", 1800), args.scoring_timeout),
+        replay_runner=replay_graph, score_sandbox_prefix=_offline_graph_sandbox(),
+    )
+    metrics = {}
+    if args.stage != "rescore":
         from workflow.graph_capacity import check_test_capacity
         capacity = check_test_capacity(test_raw=args.test_raw, output_dir=test,
                                        frozen_snapshot=val / "host/reproducible_snapshot",
                                        archive_report=args.capacity_report)
         _atomic_json(preflight / "host/test_capacity.json", capacity)
         replay = val / "host" / "final_replay"
-        metrics = {}
         for directory, raw, clean in (("train", cfg.train_raw, "train"), ("validation", cfg.validation_raw, "val")):
             metrics[directory] = cell_report(
                 raw.parent, args.clean_root / clean, replay / directory / "review/combined_predictions.csv",
                 val / "host" / f"{directory}_cell_metrics.json")
-        result = await TestHarness(
-            TestHarnessConfig(project, val, preflight / "host/preflight_attestation.json", test,
-                              args.test_raw, args.test_gold, cfg.evaluation_manifest,
-                              args.replay_timeout, args.scoring_timeout), replay_runner=replay_graph,
-            score_sandbox_prefix=_offline_graph_sandbox(),
-        ).run()
+        if reports and not all(metrics.values()):
+            print(json.dumps({"phase": "cell_metrics", "passed": metrics, "test_execution_count": 0}), flush=True)
+            return 1
+        if reports:
+            score_runner = harness.score_runner
+
+            async def sealed_score(package, gold, manifest, timeout):
+                # The harness has already checked the frozen replay and its archive.
+                reports.seal(package)
+                return await score_runner(package, gold, manifest, timeout)
+
+            harness.score_runner = sealed_score
+        result = await harness.run()
         print(json.dumps({"phase": "test", "status": result.status, "composite_score": result.score,
                           "test_execution_count": result.test_execution_count}), flush=True)
         if result.status != "SUCCESS":
             return 1
+    if reports:
+        summary = await reports.score(harness)
+        metrics["test"] = summary["status"] == "PASS"
+        print(json.dumps({"phase": "joint_report", "composite": summary["composite"],
+                          "historical": list(summary["historical"])}), flush=True)
+    else:
         metrics["test"] = cell_report(args.test_raw.parent, args.clean_root / "test",
                                      result.result_package / "graph_detection.zip", test / "host/test_cell_metrics.json")
-        print(json.dumps({"phase": "cell_metrics", "passed": metrics}), flush=True)
-        return 0 if all(metrics.values()) else 1
-    return 0
+    print(json.dumps({"phase": "cell_metrics", "passed": metrics}), flush=True)
+    return 0 if all(metrics.values()) else 1
 
 
 def main():
     parser = argparse.ArgumentParser(prog="dataclean graph", description="R-GCN 图检测与 Agent 联合清洗")
     stages = parser.add_subparsers(dest="stage", required=True)
-    for name in ("validate", "preflight", "test", "run"):
+    for name in ("validate", "preflight", "test", "run", "rescore"):
         stage = stages.add_parser(name)
         stage.add_argument("--config", type=Path, required=True)
-        if name in ("run", "validate"):
-            stage.add_argument("--prompt-file", type=Path, required=True)
+        if name != "preflight":
+            stage.add_argument("--prompt-file", type=Path, required=name != "test",
+                               help="本次 Val 使用的提示词，K29 图评分必须提供")
         if name in ("preflight", "test", "run"):
             stage.add_argument("--replay-timeout", type=float, default=1800)
-        if name in ("test", "run"):
+        if name in ("test", "run", "rescore"):
             stage.add_argument("--test-raw", type=Path, required=True)
             stage.add_argument("--test-gold", type=Path, required=True)
             stage.add_argument("--clean-root", type=Path, required=True,
                                help="宿主独占的干净源表根目录，含 train、val、test")
-            stage.add_argument("--capacity-report", type=Path,
-                               help="可选的同数据集宿主清单，含 Test 行数与格数")
+            if name != "rescore":
+                stage.add_argument("--capacity-report", type=Path,
+                                   help="可选的同数据集宿主清单，含 Test 行数与格数")
             stage.add_argument("--scoring-timeout", type=float, default=3600)
     args = parser.parse_args()
     os.umask(0o077)

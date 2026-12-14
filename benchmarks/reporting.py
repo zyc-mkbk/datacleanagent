@@ -59,6 +59,39 @@ def scorer(module, *args):
                    cwd=PROJECT, check=True)
 
 
+def build_mimic_indexes(inputs: Inputs, result: Path, cache: Path):
+    scorer("build_eval_cache", "--result-dir", result, "--ref-dir", inputs.paths["test-gold"],
+           "--ds-key", inputs.profile, "--cache-dir", cache)
+
+
+def mimic_reports(inputs: Inputs, result: Path, reports: Path, cache: Path, *,
+                  names=None, modification_log: Path | None = None, completed=None, indexed=False):
+    """Run the ordinary MIMIC definitions against one private result and one index."""
+    requested = set(names) if names is not None else {*CALIBERS, "native_string"}
+    if requested.intersection(CALIBERS):
+        if not indexed:
+            build_mimic_indexes(inputs, result, cache)
+        log = ["--modification-log", modification_log] if modification_log else []
+        for name, flags in CALIBERS.items():
+            if name in requested:
+                scorer("compute_error_metrics", "--dataset-dir", inputs.dataset, "--ds-key", inputs.profile,
+                       "--cache-dir", cache, "--split", "test", "--out", reports / f"{name}.json", *flags, *log)
+                if completed:
+                    completed(name)
+    if "native_string" in requested:
+        cohort = inputs.spec["cohort"]
+        if cohort in ("i48", "n18"):
+            native = "eval_i48_native_cells"
+            label = ["--label", cohort]
+        else:
+            native = "eval_native_cells"
+            label = []
+        scorer(native, "--dataset", inputs.dataset, "--result", result, "--split", "test",
+               "--string-compare", "--out", reports / "native_string.json", *label)
+        if completed:
+            completed("native_string")
+
+
 def score(inputs: Inputs, run_dir: Path):
     host, result, snapshot = checked_result(inputs, run_dir.resolve())
     output = host / "error_metrics"
@@ -75,21 +108,7 @@ def score(inputs: Inputs, run_dir: Path):
             reports = Path(tmp) / "reports"
             reports.mkdir()
             if inputs.mimic:
-                cache = Path(tmp) / "indexes"
-                scorer("build_eval_cache", "--result-dir", result, "--ref-dir", inputs.paths["test-gold"],
-                       "--ds-key", inputs.profile, "--cache-dir", cache)
-                for name, flags in CALIBERS.items():
-                    scorer("compute_error_metrics", "--dataset-dir", inputs.dataset, "--ds-key", inputs.profile,
-                           "--cache-dir", cache, "--split", "test", "--out", reports / f"{name}.json", *flags)
-                cohort = inputs.spec["cohort"]
-                if cohort in ("i48", "n18"):
-                    native = "eval_i48_native_cells"
-                    label = ["--label", cohort]
-                else:
-                    native = "eval_native_cells"
-                    label = []
-                scorer(native, "--dataset", inputs.dataset, "--result", result, "--split", "test",
-                       "--string-compare", "--out", reports / "native_string.json", *label)
+                mimic_reports(inputs, result, reports, Path(tmp) / "indexes")
             else:
                 files = read_json(inputs.paths["evaluation-manifest"])["files"]
                 if len(files) != 1:

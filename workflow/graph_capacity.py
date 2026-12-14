@@ -1,6 +1,7 @@
 """Estimate scratch space for a frozen graph Test from archived aggregate counts."""
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 import shutil
@@ -16,14 +17,15 @@ def check_test_capacity(*, test_raw: Path, output_dir: Path, frozen_snapshot: Pa
                         archive_report: Path | None = None) -> dict:
     """Fail before a one-shot attempt is reserved, without enumerating or reading Test raw."""
     raw = Path(test_raw).absolute()
-    if raw.name != "raw" or raw.parent.name != "test":
+    if raw.name != "raw" or raw.parent.name != "test" or raw.is_symlink() or raw.parent.is_symlink():
         raise ValueError("graph capacity check requires the dataset's test/raw path")
     dataset = raw.parent.parent.resolve()
     report = Path(archive_report) if archive_report else dataset / "v2_rawerror_k29_final_report.json"
     if report.is_symlink() or report.resolve().parent != dataset or not report.is_file():
         raise ValueError("missing trusted aggregate capacity report alongside the dataset splits")
     try:
-        data = json.loads(report.read_bytes())
+        source = report.read_bytes()
+        data = json.loads(source)
         if data["name"] != dataset.name:
             raise ValueError("capacity report names a different dataset")
         counts = data["splits"]["test"]
@@ -56,7 +58,8 @@ def check_test_capacity(*, test_raw: Path, output_dir: Path, frozen_snapshot: Pa
     if free < required:
         raise ValueError(f"图 Test 空间检查未通过：现有实现至少需 {required / 1024**3:.1f} GiB，"
                          f"目标卷可用 {free / 1024**3:.1f} GiB。")
-    return {"source": str(report.resolve()), "total_cells": cells, "total_rows": rows,
+    return {"source": str(report.resolve()), "source_sha256": hashlib.sha256(source).hexdigest(),
+            "total_cells": cells, "total_rows": rows,
             "embedding_dimension": width, "minimum_required_bytes": required, "available_bytes": free,
             "row_embeddings_bytes": embeddings, "edges_bytes": edges, "minimum_cell_jsonl_bytes": cell_json,
             "snapshot_copies_bytes": snapshot_copies, "high_cardinality_planning_bytes": planning}

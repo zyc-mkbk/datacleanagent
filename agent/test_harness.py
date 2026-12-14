@@ -12,6 +12,7 @@ import sys
 import tempfile
 import time
 import uuid
+import zipfile
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Awaitable, Callable
@@ -112,6 +113,117 @@ class TestHarnessResult:
 ReplayRunner = Callable[[ReplayRequest], Awaitable[TestReplayExecution]]
 ScoreRunner = Callable[[Path, Path, Path, float], Awaitable[ScoreExecution]]
 
+
+@dataclass(frozen=True)
+class _GraphBinding:
+    """The Val host's records are the trust anchor, not a manifest inside the package."""
+
+    host: Path
+    config: dict[str, Any]
+    identity: dict[str, Any]
+    tables: set[str]
+
+    @classmethod
+    def load(cls, source: Path) -> _GraphBinding | None:
+        host = source.parent
+        manifest = json.loads((host / "run_manifest.json").read_bytes())
+        if manifest.get("mode") != "graph_adaptive_val":
+            if (source / "frozen_manifest.json").exists() and (source / "pipeline/graph_submission.json").exists():
+                raise ValueError("graph package requires its Validation manifest")
+            return None
+        from workflow.graph_frozen import _verify
+        report = json.loads((host / "run_report.json").read_bytes())
+        config = manifest["configuration"]
+        frozen = _verify(source)
+        digest = _file_sha256(source / "frozen_manifest.json")
+        score = report.get("best_score")
+        settings = frozen["inference_config"]
+        if (Path(config["experiment_dir"]).resolve() != host.parent
+                or type(score) not in (int, float) or not 0 <= score <= 1 or score != report.get("reproducible_score")
+                or report.get("frozen_manifest_sha256") != digest
+                or not frozen.get("code_sha256") or frozen["code_sha256"] != report.get("code_sha256")
+                or frozen["model_sha256"] != report.get("model_sha256") or frozen["threshold"] != report.get("threshold")
+                or any(settings[k] != config[k] for k in ("seed", "batch_size"))
+                or config["device"] not in ("auto", settings["device"])):
+            raise ValueError("frozen graph differs from selected Validation combination")
+        evaluation = Path(config["evaluation_manifest"])
+        if _file_sha256(evaluation) != manifest["evaluation_manifest_sha256"]:
+            raise ValueError("graph evaluation manifest changed")
+        tables = set(json.loads(evaluation.read_bytes())["files"])
+        if not tables or (config.get("benchmark_profile") == "k29-1p6" and len(tables) != 12):
+            raise ValueError("invalid graph target tables")
+        identity = {
+            "validation_experiment": str(host.parent),
+            "validation_manifest_sha256": _file_sha256(host / "run_manifest.json"),
+            "validation_report_sha256": _file_sha256(host / "run_report.json"),
+            "frozen_manifest_sha256": digest,
+            "train_raw_sha256": manifest["train_raw_sha256"],
+            "validation_raw_sha256": manifest["validation_raw_sha256"],
+            "evaluation_manifest_sha256": manifest["evaluation_manifest_sha256"],
+            **{key: frozen[key] for key in ("code_sha256", "model_sha256", "threshold", "inference_config")},
+        }
+        return cls(host, config, identity, tables)
+
+    def check_train_input(self, raw: Path) -> None:
+        from workflow.graph_replay import tree_sha256
+        if raw != Path(self.config["train_raw"]).resolve() or tree_sha256(raw) != self.identity["train_raw_sha256"]:
+            raise ValueError("graph preflight requires the original Train raw")
+
+    def check_test(self, config: TestHarnessConfig, attestation: dict[str, Any], source: Path) -> None:
+        from workflow.graph_capacity import check_test_capacity
+        if (self.host / "test_reservation.json").exists():
+            raise ValueError("experiment directory must be new and empty; this graph run already reserved a Test")
+        path = config.preflight_attestation
+        expected = self.host.parent.parent / "preflight/host/preflight_attestation.json"
+        if (not path or path.is_symlink() or path.resolve() != expected
+                or attestation.get("graph") != self.identity):
+            raise ValueError("graph Test requires this experiment's preflight attestation")
+        preflight = json.loads((path.parent / "run_report.json").read_bytes())
+        if (preflight.get("status") != "SUCCESS" or preflight.get("replay_status") != "SUCCESS"
+                or preflight.get("preflight_attestation_sha256") != _file_sha256(path)):
+            raise ValueError("graph preflight attestation changed")
+        if _file_sha256(config.evaluation_manifest) != self.identity["evaluation_manifest_sha256"]:
+            raise ValueError("Test evaluation manifest differs from Validation")
+        # The CLI may have spent significant time calculating metrics since its
+        # initial check. Recheck free space before allocating the one-shot run.
+        capacity_path = path.parent / "test_capacity.json"
+        previous = json.loads(capacity_path.read_bytes()) if capacity_path.exists() else None
+        current = check_test_capacity(test_raw=config.test_raw, output_dir=config.test_experiment,
+                                      frozen_snapshot=source, archive_report=previous["source"] if previous else None)
+        if previous and previous["source_sha256"] != current["source_sha256"]:
+            raise ValueError("graph capacity metadata changed")
+
+    def reserve(self, experiment: Path, frozen_hash: str) -> None:
+        # The ordinary Test lock is per destination. Also guard the source Val
+        # run against a second attempt with a different destination.
+        try:
+            with (self.host / "test_reservation.json").open("x", encoding="utf-8") as stream:
+                json.dump({"test_experiment": str(experiment), "frozen_snapshot_sha256": frozen_hash}, stream)
+                stream.flush()
+                os.fsync(stream.fileno())
+        except FileExistsError:
+            raise ValueError("this graph Validation run has already reserved a Test") from None
+
+    def check_result(self, result: Path, raw: Path) -> None:
+        from workflow.graph_replay import tree_sha256
+        outputs = {p.relative_to(result).as_posix() for p in result.rglob("*.csv")}
+        if outputs != self.tables:
+            raise ValueError("graph replay output tables do not match the evaluation manifest")
+        with zipfile.ZipFile(result / "graph_detection.zip") as archive:
+            if (sorted(archive.namelist()) != ["combined_predictions.csv", "summary.json"]
+                    or archive.getinfo("summary.json").file_size > 65536
+                    or not archive.getinfo("combined_predictions.csv").file_size):
+                raise ValueError("invalid graph detection archive")
+            summary = json.loads(archive.read("summary.json"))
+        if (not isinstance(summary, dict) or summary.get("evidence_schema_version") != 2
+                or summary.get("raw_sha256") != tree_sha256(raw)
+                or (raw == Path(self.config["train_raw"]).resolve()
+                    and summary["raw_sha256"] != self.identity["train_raw_sha256"])
+                or any(summary.get(k) != self.identity[k] for k in
+                       ("frozen_manifest_sha256", "model_sha256", "code_sha256", "threshold", "inference_config"))):
+            raise ValueError("graph detection evidence belongs to a different replay")
+
+
 class TestPreflight:
     __test__ = False
     """Run a frozen Validation pipeline on large public Validation raw data."""
@@ -139,6 +251,9 @@ class TestPreflight:
         preflight_raw = self.config.preflight_raw.expanduser().resolve()
         _require_directory(preflight_raw, "preflight raw")
         _require_positive_timeout(self.config.replay_timeout_seconds, "replay timeout")
+        graph = _GraphBinding.load(source)
+        if graph:
+            graph.check_train_input(preflight_raw)
         _atomic_json(
             self.host_dir / "run_manifest.json",
             {
@@ -154,7 +269,7 @@ class TestPreflight:
             phase="preflight",
             frozen_snapshot=self.frozen_snapshot,
             raw_root=preflight_raw,
-            train_reference=train_reference,
+            train_reference=None if graph else train_reference,
             runtime_root=self.host_dir / "replay_runtime",
             retained_result_root=self.host_dir / "preflight_result_package",
             timeout_seconds=self.config.replay_timeout_seconds,
@@ -197,7 +312,7 @@ class TestPreflight:
             )
 
         _verify_frozen_unchanged(source, self.frozen_snapshot, frozen_hash)
-        replay = _validate_structured_execution(replay)
+        replay = _validate_structured_execution(replay, graph, preflight_raw)
         if replay.status != "SUCCESS":
             _remove_owned_path(replay.result_root, self.experiment)
             return self._finish(
@@ -216,6 +331,7 @@ class TestPreflight:
                 "status": "SUCCESS",
                 "frozen_snapshot_sha256": frozen_hash,
                 "preflight_raw_identity": _directory_identity(preflight_raw),
+                **({"graph": graph.identity} if graph else {}),
                 "duration_seconds": replay.duration_seconds,
                 "output_file_count": replay.output_file_count,
                 "output_bytes": replay.output_bytes,
@@ -258,6 +374,8 @@ class TestPreflight:
             replay_duration_seconds=replay.duration_seconds if replay else 0.0,
         )
         payload = _result_payload(result)
+        if attestation and (self.frozen_snapshot / "frozen_manifest.json").is_file():
+            payload["preflight_attestation_sha256"] = _file_sha256(attestation)
         if replay is not None:
             payload["replay"] = _replay_payload(replay)
         if error:
@@ -322,6 +440,9 @@ class TestHarness:
         _require_file(self.config.evaluation_manifest, "evaluation manifest")
         _require_positive_timeout(self.config.replay_timeout_seconds, "replay timeout")
         _require_positive_timeout(self.config.scoring_timeout_seconds, "scoring timeout")
+        graph = _GraphBinding.load(source)
+        if graph:
+            graph.check_test(self.config, attestation, source)
         _prepare_new_experiment(self.experiment)
         self.host_dir.mkdir()
         snapshot_agent_workdir(source, self.frozen_snapshot)
@@ -334,6 +455,7 @@ class TestHarness:
             {
                 "schema_version": 1,
                 "mode": "strict_one_shot_test",
+                **({"graph": graph.identity} if graph else {}),
                 "validation_experiment": str(self.config.validation_experiment.resolve()),
                 "preflight_attestation_sha256": (
                     _file_sha256(self.config.preflight_attestation)
@@ -355,11 +477,13 @@ class TestHarness:
             phase="test_replay",
             frozen_snapshot=self.frozen_snapshot,
             raw_root=self.config.test_raw.resolve(),
-            train_reference=train_reference,
+            train_reference=None if graph else train_reference,
             runtime_root=self.host_dir / "replay_runtime",
             retained_result_root=self.host_dir / "test_result_package",
             timeout_seconds=self.config.replay_timeout_seconds,
         )
+        if graph:
+            graph.reserve(self.experiment, frozen_hash)
         _atomic_json(
             self.host_dir / "test_started.json",
             {
@@ -399,7 +523,7 @@ class TestHarness:
             )
 
         _verify_frozen_unchanged(source, self.frozen_snapshot, frozen_hash)
-        replay = _validate_structured_execution(replay)
+        replay = _validate_structured_execution(replay, graph, request.raw_root)
         if replay.status != "SUCCESS" or replay.result_root is None:
             return self._finish(
                 status="REPLAY_FAILED",
@@ -919,13 +1043,18 @@ def _verify_frozen_unchanged(source: Path, frozen: Path, expected_hash: str) -> 
         )
 
 
-def _validate_structured_execution(execution: TestReplayExecution) -> TestReplayExecution:
+def _validate_structured_execution(execution: TestReplayExecution, graph: _GraphBinding | None = None,
+                                   raw: Path | None = None) -> TestReplayExecution:
+    if graph and execution.status == "SUCCESS" and execution.result_root is None:
+        return replace(execution, status="INVALID_OUTPUT", stderr="missing graph result package")
     if execution.status != "SUCCESS" or execution.result_root is None:
         return execution
     try:
         validate_plain_directory_tree(execution.result_root)
         file_count, output_bytes = _structured_output_stats(execution.result_root)
-    except ValueError as exc:
+        if graph:
+            graph.check_result(execution.result_root, raw)
+    except (ValueError, OSError, zipfile.BadZipFile) as exc:
         return replace(execution, status="INVALID_OUTPUT", stderr=str(exc))
     if file_count == 0:
         return replace(

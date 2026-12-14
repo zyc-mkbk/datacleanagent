@@ -77,4 +77,4 @@ DCA_LIVE_SANDBOX_TEST=1 python -m pytest -q
 
 ## R-GCN 图检测与联合清洗
 
-终端子命令 `dataclean graph` 使用本项目的 Agent、四个清洗技能与工具组。图检测器由宿主在每轮验证开始时运行。K29 的提示词、资产路径、冻结预检和评分说明见 [K29 联合清洗实验](examples/k29_graph/README.md)。
+终端子命令 `dataclean graph` 使用本项目的 Agent、四个清洗技能与工具组。每轮同时提供 Train 与 Val 两份图预测。Agent 可调用 `train_self_check()` 反复自检。宿主独立核验 Val 证据，从初始权重训练候选并按同一程序的 Val 综合分选优。K29 的提示词、资产路径、冻结预检和评分说明见 [K29 联合清洗实验](examples/k29_graph/README.md)。

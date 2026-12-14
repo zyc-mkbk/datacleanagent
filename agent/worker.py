@@ -30,12 +30,41 @@ def _result_payload(value: Any) -> Any:
     return value
 
 
+class _TrainChecks:
+    """The worker exclusively owns stdin for the duration of one run_turn."""
+
+    def __init__(self, reader: TextIO, writer: TextIO) -> None:
+        self.reader = reader
+        self.writer = writer
+        self.turn_id: int | None = None
+        self.sequence = 0
+        self.lock = asyncio.Lock()
+
+    async def __call__(self) -> dict[str, Any]:
+        async with self.lock:
+            if self.turn_id is None:
+                raise RuntimeError("Train self-check requires an active turn")
+            self.sequence += 1
+            _write_message(self.writer, {"event": "train_self_check", "id": self.turn_id,
+                                         "check_id": self.sequence})
+            reply = json.loads(await asyncio.to_thread(self.reader.readline))
+            if (not isinstance(reply, dict) or reply.get("event") != "train_self_check_result"
+                    or type(reply.get("id")) is not int or reply["id"] != self.turn_id
+                    or type(reply.get("check_id")) is not int or reply["check_id"] != self.sequence
+                    or not isinstance(reply.get("result"), dict)):
+                raise RuntimeError("Train self-check reply mismatch")
+            return reply["result"]
+
+
 async def serve_worker(
     runtime: Any,
     *,
     reader: TextIO = sys.stdin,
     writer: TextIO = sys.stdout,
 ) -> None:
+    checks = _TrainChecks(reader, writer)
+    if os.environ.pop("DCA_TRAIN_SELF_CHECK", "") == "1":
+        runtime.train_self_check = checks
     await runtime.initialize()
     _write_message(writer, {"event": "ready"})
     closed = False
@@ -50,7 +79,12 @@ async def serve_worker(
                 command = request.get("command")
                 if command == "run_turn":
                     prompt = str(request.get("prompt") or "")
-                    result = await runtime.run_turn(prompt)
+                    checks.turn_id = request_id
+                    checks.sequence = 0
+                    try:
+                        result = await runtime.run_turn(prompt)
+                    finally:
+                        checks.turn_id = None
                     _write_message(
                         writer,
                         {"id": request_id, "result": _result_payload(result)},

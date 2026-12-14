@@ -58,13 +58,19 @@ def fixture(root, name):
     """Pin only the generated input hashes in an isolated copy of the launch config."""
     project = root / "project"
     project.mkdir()
-    for folder in ("agent", "lib", "workflow", "scoring", "skills", "prompts", "evaluation_manifests", "benchmarks"):
+    for folder in ("agent", "lib", "workflow", "scoring", "skills", "evaluation_manifests", "benchmarks"):
         shutil.copytree(PROJECT / folder, project / folder, ignore=shutil.ignore_patterns("__pycache__"))
     for file in ("dataclean", "config_loader.py", "model_config.yaml"):
         shutil.copy2(PROJECT / file, project / file)
     profiles_file = project / "benchmarks/profiles.json"
     profiles = json.loads(profiles_file.read_text())
     spec = profiles[name]
+    # Historical prompts contain private examples and are absent from Git.
+    # Never copy them into a loopback fixture, even in an authorized checkout.
+    prompt = project / "prompts" / spec["prompt"]
+    prompt.parent.mkdir()
+    prompt.write_text("按训练示例处理合成表格。保留原始文件。", encoding="utf-8")
+    spec["prompt_sha256"] = sha(prompt)
     data_root = root / "datasets"
     dataset = data_root / spec["dataset"]
     dataset.mkdir(parents=True)
@@ -111,7 +117,7 @@ def fixture(root, name):
     return project, data_root, view / "validation/raw"
 
 
-def loopback_model(command, requests):
+def loopback_model(command, requests, *, steps=None):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
@@ -119,13 +125,13 @@ def loopback_model(command, requests):
         def do_POST(self):
             req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             requests.append(req)
-            if self.path != "/v1/chat/completions" or req["model"] != "fixture-model" or len(requests) > 6:
+            actions = steps or [("Skill", {"skill": "correction_intra_table_errors"}), ("Bash", {"command": command})]
+            if self.path != "/v1/chat/completions" or req["model"] != "fixture-model" or len(requests) > len(actions) + 1:
                 self.send_error(400)
                 return
-            actions = [("Skill", {"skill": "correction_intra_table_errors"}), ("Bash", {"command": command})]
             delta = {"role": "assistant"}
             done = "stop"
-            if len(requests) <= len(actions):
+            if len(requests) <= len(actions) and actions[len(requests)-1]:
                 tool, args = actions[len(requests)-1]
                 delta["tool_calls"] = [{"index": 0, "id": f"call-{len(requests)}", "type": "function",
                                         "function": {"name": tool, "arguments": json.dumps(args)}}]

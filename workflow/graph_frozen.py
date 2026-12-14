@@ -58,9 +58,9 @@ def _plain_files(root: Path) -> list[Path]:
     for p in sorted(root.rglob("*")):
         if p.is_symlink():
             raise ValueError("symlink in frozen artifact")
-        if p.is_file() and "__pycache__" not in p.relative_to(root).parts:
+        if p.is_file():
             result.append(p)
-        elif not p.is_dir() and not p.is_file():
+        elif not p.is_dir():
             raise ValueError("special file in frozen artifact")
     return result
 
@@ -84,13 +84,30 @@ def _file_hashes(package: Path) -> dict[str, str]:
     return files
 
 
-def _verify(package: Path) -> dict[str, Any]:
+def _check_settings(settings: dict[str, Any]) -> None:
+    if (not isinstance(settings, dict) or set(settings) != {"seed", "batch_size", "device"}
+            or type(settings["seed"]) is not int or settings["seed"] < 0
+            or type(settings["batch_size"]) is not int or settings["batch_size"] < 1
+            or settings["device"] not in ("cpu", "cuda", "mps", "auto")):
+        raise ValueError("invalid frozen inference settings")
+
+
+def _verify(package: Path, expected: dict[str, Any] | None = None) -> dict[str, Any]:
     manifest_path = package / "frozen_manifest.json"
     if manifest_path.is_symlink():
         raise ValueError("frozen integrity manifest is a symlink")
     manifest = _json(manifest_path)
-    if manifest.get("schema_version") != 1 or manifest.get("files") != _file_hashes(package):
+    if (manifest.get("schema_version") != 1 or manifest.get("mode") != "frozen_no_agent_no_training"
+            or (expected is not None and expected != manifest) or manifest.get("files") != _file_hashes(package)):
         raise ValueError("frozen package integrity verification failed")
+    _check_settings(manifest.get("inference_config"))
+    # Earlier standalone exports did not have an explicit selection record.
+    if "code_sha256" in manifest:
+        model = _json(package / "model/model_manifest.json")
+        if (manifest["code_sha256"] != tree_sha256(package / "pipeline")
+                or manifest.get("model_sha256") != manifest["files"].get("model/weights.pt")
+                or manifest.get("threshold") != model.get("threshold")):
+            raise ValueError("frozen detector or pipeline binding mismatch")
     return manifest
 
 
@@ -98,10 +115,7 @@ def freeze_pipeline(*, code_dir: Path, model_bundle: Path, output_dir: Path,
                     embedding_model_dir: Path | None = None, inference_config: dict[str, Any] | None = None) -> dict[str, Any]:
     """Snapshot code/model/runtime without source datasets or training entrypoints."""
     settings = {"seed": 666, "batch_size": 64, "device": "cpu", **(inference_config or {})}
-    if (set(settings) != {"seed", "batch_size", "device"} or not isinstance(settings["seed"], int)
-            or settings["seed"] < 0 or not isinstance(settings["batch_size"], int) or settings["batch_size"] < 1
-            or settings["device"] not in {"cpu", "cuda", "mps", "auto"}):
-        raise ValueError("invalid frozen inference settings")
+    _check_settings(settings)
     if settings["device"] == "auto":
         import torch
         settings["device"] = "cuda" if torch.cuda.is_available() else "cpu"
@@ -129,10 +143,12 @@ def freeze_pipeline(*, code_dir: Path, model_bundle: Path, output_dir: Path,
     if embedding_model_dir:
         _plain_files(Path(embedding_model_dir))
     output.mkdir(parents=True)
-    snapshot_code(code, output / "pipeline")
+    code_hash = snapshot_code(code, output / "pipeline")
     (output / "model").mkdir()
     for name in _MODEL_FILES:
         shutil.copyfile(model / name, output / "model" / name)
+    if _json(output / "model/model_manifest.json") != source_manifest:
+        raise ValueError("selected detector metadata changed while freezing")
     if embedding_model_dir:
         shutil.copytree(Path(embedding_model_dir), output / "embedding_model")
         # The backend's artifact hash stays authoritative across portable paths.
@@ -159,16 +175,21 @@ def freeze_pipeline(*, code_dir: Path, model_bundle: Path, output_dir: Path,
     submission = {"schema_version": 1, "result_root": "result", "replay": {
         "argv": ["python", "replay.py", "--raw-root", "{raw_root}", "--output-dir", "{output_dir}"]}}
     (output / "submission.json").write_text(json.dumps(submission, indent=2), encoding="utf-8")
-    manifest = {"schema_version": 1, "mode": "frozen_no_agent_no_training", "inference_config": settings, "files": _file_hashes(output)}
+    files = _file_hashes(output)
+    if any(files["model/" + name] != digest for name, digest in source_manifest["files"].items()):
+        raise ValueError("selected detector changed while freezing")
+    selection = {"code_sha256": code_hash, "model_sha256": files["model/weights.pt"],
+                 "threshold": source_manifest["threshold"], "inference_config": settings}
+    manifest = {"schema_version": 1, "mode": "frozen_no_agent_no_training", **selection, "files": files}
     (output / "frozen_manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-    return {"status": "SUCCESS", "frozen_package": str(output),
-            "model_sha256": manifest["files"]["model/weights.pt"], "file_count": len(manifest["files"])}
+    return {"status": "SUCCESS", "frozen_package": str(output), **selection,
+            "frozen_manifest_sha256": _sha(output / "frozen_manifest.json"), "file_count": len(files)}
 
 
 class _LocalDetector:
-    def __init__(self, package: Path):
+    def __init__(self, package: Path, settings: dict[str, Any]):
         self.embedding_model = package / "embedding_model"
-        self.settings = _json(package / "frozen_manifest.json")["inference_config"]
+        self.settings = settings
 
     def detect(self, raw_root: Path, model_bundle: Path, output_dir: Path) -> dict[str, Any]:
         from graph.cell_runtime import run_detection
@@ -196,14 +217,15 @@ async def replay_frozen(*, package_dir: Path, raw_dir: Path, output_dir: Path,
             raise ValueError("replay output overlaps frozen assets")
     output.parent.mkdir(parents=True, exist_ok=True)
     submission = load_graph_submission(package / "pipeline")
-    detector = backend or _LocalDetector(package)
+    detector = backend or _LocalDetector(package, before["inference_config"])
     reviewed = submission.schema_version == 2
+    raw_hash = tree_sha256(raw) if reviewed else None
     detection_artifact = {}
     with tempfile.TemporaryDirectory(prefix="graph-frozen-") as temporary:
         scratch = Path(temporary)
         report = detector.detect(raw, package / "model", scratch / "detection")
         predictions = Path(report["predictions"])
-        _verify(package)
+        _verify(package, before)
         review_path = scratch / "reviews.csv"
         await stage_executor(workdir=package / "pipeline", argv=submission.repair_argv,
                              raw_root=raw, predictions=predictions, output_dir=scratch / "repaired",
@@ -218,14 +240,16 @@ async def replay_frozen(*, package_dir: Path, raw_dir: Path, output_dir: Path,
         await stage_executor(workdir=package / "pipeline", argv=submission.convert_argv,
                              raw_root=scratch / "repaired", predictions=predictions, output_dir=converted,
                              runtime_dir=scratch / "convert_runtime")
-        _verify(package)
+        _verify(package, before)
         if reviewed:
             # The outer Test harness retains only the result directory. Keep its
             # reference-table scoring independent from the Cell-level detections.
             summary = {key: combined[key] for key in ("cell_count", "reviewed_count", "changed_count",
                                                        "review_outcomes", "charttime_coverage")}
             summary.update(evidence_schema_version=2, model_sha256=before["files"]["model/weights.pt"],
-                           raw_sha256=tree_sha256(raw))
+                           code_sha256=before.get("code_sha256"), threshold=before.get("threshold"),
+                           inference_config=before["inference_config"], raw_sha256=raw_hash,
+                           frozen_manifest_sha256=_sha(package / "frozen_manifest.json"))
             archive_name = "graph_detection.zip"
             descriptor = os.open(converted / archive_name, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
             with (os.fdopen(descriptor, "wb") as stream,

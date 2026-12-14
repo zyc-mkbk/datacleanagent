@@ -9,7 +9,7 @@ import os
 import sys
 import time
 import uuid
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from importlib.metadata import version
@@ -33,15 +33,15 @@ from agentscope.event import (
     ToolResultStartEvent,
     ToolResultTextDeltaEvent,
 )
-from agentscope.message import Msg, TextBlock, UserMsg
+from agentscope.message import Msg, TextBlock, ToolResultState, UserMsg
 from agentscope.middleware import MiddlewareBase
 from agentscope.model import ChatResponse, FinishedReason
-from agentscope.permission import PermissionContext, PermissionMode
+from agentscope.permission import PermissionBehavior, PermissionContext, PermissionDecision, PermissionMode
 from agentscope.skill import LocalSkillLoader
 from agentscope.state import AgentState
 from agentscope.tool import (
     Bash, Edit, Glob, Grep, Read, TaskCreate, TaskGet, TaskList, TaskUpdate,
-    Toolkit, ToolChunk, Write,
+    Toolkit, ToolBase, ToolChunk, Write,
 )
 from agentscope.workspace import LocalWorkspace
 from jsonschema.exceptions import ValidationError as SchemaValidationError
@@ -500,11 +500,45 @@ def scrub_model_secrets_from_environment() -> None:
         os.environ.pop(key, None)
 
 
+TrainCheck = Callable[[], Awaitable[dict[str, Any]]]
+
+
+class TrainSelfCheck(ToolBase):
+    """Run a host-provided, Train-only replay without exposing a file API."""
+
+    name = "train_self_check"
+    description = (
+        "在写好 graph_submission.json 和声明的脚本后，调用宿主在隔离目录重放当前版本。"
+        "仅检查 Train 和本轮的 Train 图预测，返回结构、分表得分和差异汇总。"
+        "根据反馈修改后可以再次调用，不会提交 Val 或消耗外层轮次。无需参数。"
+    )
+    input_schema = {"type": "object", "properties": {}, "additionalProperties": False}
+    is_concurrency_safe = False
+    is_read_only = False
+
+    def __init__(self, check: TrainCheck) -> None:
+        super().__init__()
+        self.check = check
+
+    async def check_permissions(self, tool_input, context):
+        return PermissionDecision(behavior=PermissionBehavior.ALLOW, message="只在宿主的 Train 沙箱中自检")
+
+    async def call(self, **kwargs):
+        if kwargs:
+            return ToolChunk(content=[TextBlock(text="train_self_check 无需参数。")],
+                             state=ToolResultState.ERROR)
+        result = await self.check()
+        state = ToolResultState.ERROR if result.get("status") in {"ERROR", "TIMEOUT"} else ToolResultState.SUCCESS
+        return ToolChunk(content=[TextBlock(text=json.dumps(result, ensure_ascii=False, allow_nan=False))],
+                         state=state)
+
+
 def build_toolkit(
     workdir: str | Path,
     *,
     skill_dirs: tuple[str | Path, ...] = (),
     public_read_roots: tuple[str | Path, ...] = (),
+    train_self_check: TrainCheck | None = None,
 ) -> Toolkit:
     root = Path(workdir).expanduser().resolve()
     backend = ReliableLocalBackend()
@@ -520,6 +554,8 @@ def build_toolkit(
         TaskList(),
         TaskUpdate(),
     ]
+    if train_self_check is not None:
+        tools.append(TrainSelfCheck(train_self_check))
     loaders = [
         LocalSkillLoader(
             directory=str(Path(item).expanduser().resolve()),
@@ -662,6 +698,7 @@ class DataCleanAgentRuntime:
         output: TextIO | None = None,
     ) -> None:
         self.config = config.normalized()
+        self.train_self_check: TrainCheck | None = None
         self.output = output or sys.stdout
         self.compression_policy = CompressionPolicy()
         self.agent: CompactionAgent | None = None
@@ -711,6 +748,7 @@ class DataCleanAgentRuntime:
             self.config.workdir,
             skill_dirs=self.config.skill_dirs,
             public_read_roots=self.config.public_read_roots,
+            train_self_check=self.train_self_check,
         )
         tool_schemas = await toolkit.get_tool_schemas()
         model = make_model()

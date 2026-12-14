@@ -13,9 +13,15 @@ import shutil
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
-from agent.harness import HarnessProgress, _RedactingTee, _turn_metrics, record_round_score
+from workflow.graph_evidence import EvidenceLedger
+from workflow.graph_selection import Combination, Detector, Selection, alarm_changes, choose_next
+from workflow.graph_train_check import train_feedback, train_replay_passed
+from workflow.graph_val_cache import _prediction_hash
+
+from agent.harness import _RedactingTee, _turn_metrics
 from agent.harness_sandbox import require_path_isolated, sandbox_visible_recursive_roots
 from agent.worker_client import JsonlWorkerClient, SandboxedWorkerConfig, build_sandboxed_worker_launch
 from workflow.graph_pseudo import select_reviewed_cells
@@ -50,6 +56,8 @@ class GraphValConfig:
     pseudo_weight: float = .25
     expected_initial_model_sha256: str | None = None
     source_ready_timeout_seconds: float = 0
+    adaptation_enabled: bool = True
+    benchmark_profile: str = ""
 
 
 class RGCNBackend:
@@ -67,12 +75,13 @@ class RGCNBackend:
         return self.cache.detect(run_detection, raw_dir=raw_root, model_bundle=model_bundle,
                                  output_dir=output_dir, **self.inference)
 
-    def adapt(self, parent_bundle: Path, original_root: Path, repaired_root: Path, pseudo_cells: Path, output_dir: Path) -> dict[str, Any]:
+    def adapt(self, parent_bundle: Path, original_root: Path, repaired_root: Path, pseudo_cells: Path,
+              output_dir: Path, *, expected_views: dict) -> dict[str, Any]:
         from graph.cell_adaptation import run_adaptation
         return run_adaptation(parent_bundle=parent_bundle, source_graph_dir=self.source[0],
             source_supervision_dir=self.source[1], source_embedding_dir=self.source[2],
             original_raw_dir=original_root, target_raw_dir=repaired_root, pseudo_cells=pseudo_cells, output_dir=output_dir,
-            **self.inference, **self.training)
+            expected_views=expected_views, **self.inference, **self.training)
 
 
 def _write(path: Path, payload: dict[str, Any]) -> None:
@@ -82,8 +91,10 @@ def _write(path: Path, payload: dict[str, Any]) -> None:
     temporary.replace(path)
 
 
-def _publish_predictions(workdir: Path, source: Path) -> None:
-    # Pin both directories. The worker may have replaced entries between rounds.
+def _publish_predictions(workdir: Path, split: str, source: Path) -> None:
+    if split not in ("train", "validation"):
+        raise ValueError("unknown detection split")
+    # Pin all directories. The worker may have replaced entries between rounds.
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     work = os.open(workdir, flags)
     try:
@@ -91,7 +102,15 @@ def _publish_predictions(workdir: Path, source: Path) -> None:
             os.mkdir("inputs", mode=0o700, dir_fd=work)
         except FileExistsError:
             pass
-        inputs = os.open("inputs", flags, dir_fd=work)
+        parent = os.open("inputs", flags, dir_fd=work)
+        try:
+            try:
+                os.mkdir(split, mode=0o700, dir_fd=parent)
+            except FileExistsError:
+                pass
+            inputs = os.open(split, flags, dir_fd=parent)
+        finally:
+            os.close(parent)
         try:
             temp = ".predictions-" + secrets.token_hex(16)
             fd = os.open(temp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=inputs)
@@ -117,22 +136,21 @@ def _score(report: dict[str, Any]) -> float:
     return value
 
 
-def train_replay_passed(report: dict[str, Any]) -> bool:
-    """Check actual counts and structure, not a rounded composite score."""
-    files = report.get("file_reports") or []
-    details = report.get("detail_metrics") or {}
-    if (report.get("status") != "SUCCESS" or not files or report.get("extra_result_files")
-            or details.get("reference_file_count") != len(files)
-            or details.get("matched_file_count") != len(files)):
-        return False
-    for item in files:
-        if (item.get("status") != "compared" or item.get("missing_columns") or item.get("extra_columns")
-                or item.get("missing_key_columns") or item.get("reference_columns") != item.get("result_columns")):
-            return False
-        counts = [item.get(name) for name in ("reference_rows", "result_rows", "matched_key_rows", "exact_row_matches")]
-        if any(not isinstance(value, int) or value < 0 for value in counts) or len(set(counts)) != 1:
-            return False
-    return True
+_REPLAY_ERRORS = (ValueError, RuntimeError, OSError, KeyError, csv.Error, TimeoutError)
+
+
+class InvalidTrain(ValueError):
+    def __init__(self, report):
+        super().__init__("Train output failed structural checks")
+        self.feedback = train_feedback(report)
+
+
+@dataclass(frozen=True)
+class Evaluation:
+    pair: Combination
+    train: dict
+    val: dict
+    review: dict
 
 
 class GraphValidationRunner:
@@ -144,6 +162,10 @@ class GraphValidationRunner:
         self.worker = worker
         self.backend = backend or RGCNBackend(config)
         self.worker_log = None
+        self._active = None
+        self._checks = 0
+        self._candidates: dict[str, Detector] = {}
+        self.selection = Selection()
 
     def _prepare(self, prompt: str = "") -> None:
         c = self.config
@@ -170,16 +192,28 @@ class GraphValidationRunner:
             require_path_isolated(private, public, error_message="private/public path overlap")
         self.val_keys = load_evaluation_manifest(c.evaluation_manifest, c.validation_gold)
         self.train_keys = load_evaluation_manifest(c.evaluation_manifest, c.train_reference)
+        if type(c.adaptation_enabled) is not bool or c.benchmark_profile not in {"", "k29-1p6"}:
+            raise ValueError("invalid adaptation flag or benchmark profile")
+        if c.benchmark_profile and (len(self.val_keys) != 12 or self.train_keys != self.val_keys):
+            raise ValueError("K29 requires the same twelve target tables on Train and Val")
+        if c.train_raw.resolve() == c.validation_raw.resolve():
+            raise ValueError("Train and Val must have distinct raw roots")
+        self.initial = Detector(c.model_bundle.resolve(), initial_hash)
+        self._origin_hash = tree_sha256(self.initial.path)
+        self._inputs = {raw: tree_sha256(raw) for raw in (c.train_raw, c.validation_raw)}
         self.experiment.mkdir(parents=True, exist_ok=False)
         self.workdir.mkdir()
         self.host.mkdir()
+        self.ledger = EvidenceLedger(c.validation_raw, self.host / "evidence")
         _write(self.host / "run_manifest.json", {"schema_version": 2, "mode": "graph_adaptive_val",
-            "target_supervision": "explicit_agent_reviews", "initial_model_sha256": initial_hash,
+            "train_raw_sha256": self._inputs[c.train_raw], "validation_raw_sha256": self._inputs[c.validation_raw],
+            "evaluation_manifest_sha256": hashlib.sha256(c.evaluation_manifest.read_bytes()).hexdigest(),
+            "target_supervision": "independently_verified_val_reviews", "initial_model_sha256": initial_hash,
             "train_reference": str(c.train_reference.resolve()),
             "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
             "skills": {p.parent.name: hashlib.sha256(p.read_bytes()).hexdigest()
                        for p in sorted((c.project_root / "skills").glob("*/SKILL.md"))},
-            "model_switch": "every_successful_update", "threshold": "inherited_from_initial_model",
+            "model_switch": "compare_same_code_from_initial" if c.adaptation_enabled else "fixed", "threshold": "inherited_from_initial_model",
             "pretraining_experiment_overlap": "NOT_AUDITED",
             "configuration": {name: str(value) if isinstance(value, Path) else value for name, value in vars(c).items()}})
 
@@ -199,13 +233,9 @@ class GraphValidationRunner:
         secrets = [environment.get("OPENAI_API_KEY", "")]
         secrets.extend(json.loads(environment.get("OPENAI_API_KEYS_JSON", "[]")))
         return JsonlWorkerClient(command=launch.command, cwd=launch.cwd, env=launch.env,
-            stream_limit=64 * 1024 * 1024, output=_RedactingTee((self.worker_log,), tuple(str(v) for v in secrets if v)))
+            train_self_check=self._self_check, stream_limit=64 * 1024 * 1024, output=_RedactingTee((self.worker_log,), tuple(str(v) for v in secrets if v)))
 
-    async def _detect(self, raw: Path, model: Path, output: Path) -> dict[str, Any]:
-        return await asyncio.to_thread(self.backend.detect, raw, model, output)
-
-    async def _pipeline(self, code: Path, raw: Path, detection: dict[str, Any], root: Path,
-                        *, train_passed: bool | None = None) -> tuple[Path, dict[str, Any]]:
+    async def _pipeline(self, code: Path, raw: Path, detection: dict[str, Any], root: Path) -> tuple[Path, dict[str, Any]]:
         submission = load_graph_submission(code)
         if submission.schema_version != 2:
             raise ValueError("Adaptive Val requires schema_version=2 with explicit cell reviews")
@@ -216,7 +246,7 @@ class GraphValidationRunner:
                             output_dir=repaired, runtime_dir=root / "repair_runtime", review_path=reviews,
                             timeout_seconds=self.config.replay_timeout_seconds)
         selected = select_reviewed_cells(raw_dir=raw, repaired_dir=repaired, predictions_before=predictions,
-                                         reviews_path=reviews, output_dir=root / "review", train_passed=train_passed)
+                                         reviews_path=reviews, output_dir=root / "review", train_passed=None)
         await execute_stage(workdir=code, argv=submission.convert_argv, raw_root=repaired, predictions=predictions,
                             output_dir=converted, runtime_dir=root / "convert_runtime",
                             timeout_seconds=self.config.replay_timeout_seconds)
@@ -230,7 +260,11 @@ class GraphValidationRunner:
         return (prompt + "\n[Graph-adaptive Val contract]\n"
             f"Train raw: {self.config.train_raw.resolve()}\nTrain target: {self.config.train_reference.resolve()}\n"
             f"Val raw: {self.config.validation_raw.resolve()}\nAgent workdir: {self.workdir}\n"
-            "Current detections: inputs/predictions.csv. Write graph_submission.json and declared reproducible code. "
+            "Train detections: inputs/train/predictions.csv. Val detections: inputs/validation/predictions.csv. "
+            "First learn on Train raw, reference and Train detections. Write graph_submission.json and declared code. "
+            "Call train_self_check() to replay the current code on Train as needed before submitting. "
+            "Inspect structural issues and residuals. The host rechecks the submitted version. "
+            "Then apply general rules to Val raw and its own detections. Never hardcode examples or paths. "
             "Repair must preserve input file names, column order and row positions; conversion then creates the target format. "
             "The repair script must also write a CSV using os.environ['GRAPH_REVIEW_PATH'] when provided. "
             "Header: table,raw_row_index,column,decision,original_value,repaired_value,repair_confirmed. "
@@ -242,154 +276,278 @@ class GraphValidationRunner:
             "alarms when rules identify additional errors. Independently examine every icu/chartevents.charttime, "
             "including graph-negative cells. Record uncertain when the available evidence is insufficient. "
             "Never label untouched cells clean by default. A header-only CSV is valid when no cells were reviewed. "
-            "The host executes both stages from scratch on Train and Val, provides aggregate feedback, and fine-tunes the detector. "
+            "The host executes both stages from scratch on Train and Val, provides aggregate feedback, and independently verifies evidence for optional updates. "
             "Use detection coordinates, never access private labels. Outputs are fresh directories supplied dynamically. "
             "The following argv is an example; scripts and all required helper/config files must be declared in code_files.\n"
             + json.dumps(contract, ensure_ascii=False) + "\nFeedback:\n" + json.dumps(feedback, ensure_ascii=False))
 
+    def _check_detection(self, raw: Path, detector: Detector, report: dict) -> None:
+        identity = report["detection_identity"]
+        path = Path(report["predictions"])
+        if (detector == self.initial and tree_sha256(detector.path) != self._origin_hash):
+            raise ValueError("initial detector metadata changed")
+        if (not self.selection.valid(detector) or report["status"] != "SUCCESS"
+                or report["model_sha256"] != detector.sha256 or _model_weight_hash(detector.path) != detector.sha256
+                or identity["model_bundle_sha256"] != tree_sha256(detector.path)
+                or identity["raw_root"] != str(raw.resolve()) or identity["raw_sha256"] != self._inputs[raw]
+                or tree_sha256(raw) != self._inputs[raw] or self.host not in path.resolve().parents
+                or _prediction_hash(path) != report["predictions_sha256"]):
+            raise ValueError("mismatched graph input, detector or predictions")
+
+    async def _detections(self, detector: Detector, root: Path, *, publish=False) -> dict[Path, dict]:
+        c = self.config
+        results = {}
+        for raw, folder in ((c.train_raw, "train_detection"), (c.validation_raw, "detection")):
+            results[raw] = await asyncio.to_thread(self.backend.detect, raw, detector.path, root / folder)
+        # Finish both checks before publishing either split. Cached CSVs must
+        # stay private even when the Agent edits its own copies.
+        for raw, result in results.items():
+            self._check_detection(raw, detector, result)
+        if publish:
+            for raw, split in ((c.train_raw, "train"), (c.validation_raw, "validation")):
+                _publish_predictions(self.workdir, split, Path(results[raw]["predictions"]))
+        return results
+
+    async def _train(self, code, detector, detection, root):
+        c = self.config
+        self._check_detection(c.train_raw, detector, detection)
+        output, _ = await self._pipeline(code, c.train_raw, detection, root / "train")
+        return score_equal_weight_reference_directory(output, c.train_reference, self.train_keys)
+
+    async def _self_check(self) -> dict:
+        if self._active is None:
+            raise RuntimeError("no active graph turn")
+        root, detector, detection = self._active
+        self._checks += 1
+        checks = root / "self_checks"
+        checks.mkdir(exist_ok=True)
+        entry = {"check": self._checks, "model_sha256": detector.sha256,
+                 "train_raw_sha256": self._inputs[self.config.train_raw],
+                 "predictions_sha256": detection["predictions_sha256"]}
+        try:
+            with TemporaryDirectory(dir=checks) as tmp:
+                code = Path(tmp) / "code"
+                entry["code_sha256"] = snapshot_code(self.workdir, code)
+                report = await self._train(code, detector, detection, Path(tmp))
+                feedback = train_feedback(report)
+        except _REPLAY_ERRORS as exc:
+            feedback = {"train_passed": False, "error_type": type(exc).__name__,
+                        "required_action": "检查提交清单、两阶段脚本、复核表与原始坐标后重试。"}
+        _write(checks / f"check_{self._checks:04d}.json", {**entry, "result": feedback})
+        return feedback
+
+    async def _evaluate(self, index, code, detector, root, detections=None) -> Evaluation:
+        c = self.config
+        detections = detections or await self._detections(detector, root)
+        train = await self._train(code, detector, detections[c.train_raw], root)
+        _write(root / "train_score.json", train)
+        if not train_replay_passed(train):
+            raise InvalidTrain(train)
+        detection = detections[c.validation_raw]
+        self._check_detection(c.validation_raw, detector, detection)
+        result, review = await self._pipeline(code, c.validation_raw, detection, root / "validation")
+        val = score_equal_weight_reference_directory(result, c.validation_gold, self.val_keys)
+        _write(root / "val_score.json", val)
+        if not train_replay_passed(val):
+            raise ValueError("invalid Val output structure")
+        pair = Combination(index, detector, code, tree_sha256(code), _score(val), Path(detection["predictions"]))
+        return Evaluation(pair, train, val, review)
+
+    async def _adapt(self, evidence: dict, root: Path) -> Detector:
+        c, initial = self.config, self.initial
+        if (tree_sha256(initial.path) != self._origin_hash
+                or tree_sha256(c.validation_raw) != self._inputs[c.validation_raw]):
+            raise ValueError("training origin changed")
+        versions = frozenset(evidence["label_ids"])
+        if not versions or not self.selection.revoked.isdisjoint(versions):
+            raise ValueError("empty or invalid evidence")
+        digest = evidence["digest"]
+        cached = self._candidates.get(digest)
+        if cached is not None:
+            if cached.labels != versions or cached.sha256 != _model_weight_hash(cached.path):
+                raise ValueError("inconsistent candidate cache")
+            return cached
+        deadline = time.monotonic() + c.source_ready_timeout_seconds
+        while not c.source_embedding_dir.is_dir():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeError("source embeddings did not become ready")
+            await asyncio.sleep(min(30, remaining))
+        output = root / "adapted_model"
+        result = await asyncio.to_thread(self.backend.adapt, initial.path, c.validation_raw,
+            Path(evidence["repaired_root"]), Path(evidence["pseudo_cells"]), output, expected_views=evidence["views"])
+        model = Path(result["model_bundle"]).resolve()
+        if (result["status"] != "SUCCESS" or model != output / "model_bundle"
+                or result["parent_model_sha256"] != initial.sha256 or _model_weight_hash(initial.path) != initial.sha256
+                or result["model_sha256"] != _model_weight_hash(model) or result["model_sha256"] == initial.sha256
+                or result["verified_views"] != evidence["views"] or result["pseudo_label_counts"] != evidence["counts"]
+                or result["pseudo_count"] != len(versions) or result["source_training_folds"] != [0, 1, 2]
+                or result["optimizer_steps"] < 1 or len(result["losses"]) != c.epochs
+                or not all(math.isfinite(x) for x in result["losses"])):
+            raise ValueError("candidate training provenance or optimizer output invalid")
+        manifest = json.loads((model / "model_manifest.json").read_text())
+        origin = json.loads((initial.path / "model_manifest.json").read_text())
+        if manifest["parent_model_sha256"] != initial.sha256 or manifest["threshold"] != origin["threshold"]:
+            raise ValueError("candidate parent or threshold mismatch")
+        candidate = Detector(model, result["model_sha256"], versions, digest)
+        _write(output / "evidence_binding.json", {"digest": digest, "label_ids": sorted(versions),
+               "parent_model_sha256": initial.sha256, "model_sha256": candidate.sha256})
+        self._candidates[digest] = candidate
+        return candidate
+
+    async def _compare(self, old: Evaluation, evidence: dict, root: Path, record: dict) -> Evaluation:
+        selection = self.selection
+        selection.withdraw(evidence["revoked_ids"])
+        record.update(pseudo_count=len(evidence["label_ids"]), pseudo_label_counts=evidence["counts"],
+                      evidence_audit=evidence["audit"], evidence_digest=evidence["digest"],
+                      revoked_count=len(evidence["revoked_ids"]), training_origin_sha256=self.initial.sha256)
+        if not selection.valid(old.pair.detector):
+            # Never compare a candidate against revoked weights, even if they
+            # just achieved the highest score. Re-score the identical code.
+            record["withdrawn_model_sha256"] = old.pair.detector.sha256
+            old = await self._evaluate(old.pair.index, old.pair.code, self.initial, root / "fallback")
+        current = old.pair
+        record.update(before_score=current.score, comparison_model_sha256=current.detector.sha256,
+                      candidate_adopted=False, candidate_improved=False)
+        status = "DISABLED"
+        new = None
+        if self.config.adaptation_enabled:
+            if not evidence["label_ids"]:
+                status = "SKIPPED_NO_PSEUDO"
+            elif current.detector.digest == evidence["digest"]:
+                status = "UNCHANGED"
+            else:
+                try:
+                    reused = evidence["digest"] in self._candidates
+                    detector = await self._adapt(evidence, root)
+                    record["candidate_model_sha256"] = detector.sha256
+                    trial = await self._evaluate(current.index, current.code, detector, root / "candidate")
+                    changes = alarm_changes(current.predictions, trial.pair.predictions)
+                    chosen = choose_next(current, trial.pair, changes)
+                    record.update(candidate_score=trial.pair.score, alarm_changes=changes,
+                                  candidate_improved=trial.pair.score > current.score,
+                                  candidate_adopted=chosen == trial.pair)
+                    new, status = trial, "REUSED" if reused else "SUCCESS"
+                except _REPLAY_ERRORS as exc:
+                    status = "CANDIDATE_FAILED"
+                    record["candidate_error_type"] = type(exc).__name__
+        record["adaptation_status"] = status
+        previous = selection.best
+        selection.submit(current, *([new.pair] if new else []))
+        record["promoted"] = selection.best != previous
+        return new if new and record["candidate_adopted"] else old
+
+    async def _round(self, prompt: str, feedback: dict, detector: Detector):
+        selection, c = self.selection, self.config
+        index = selection.rounds + 1
+        root = self.host / "rounds" / f"round_{index:04d}"
+        root.mkdir(parents=True)
+        print(f"[Graph Val] {index}/{c.max_rounds} detecting Train and Val", file=sys.stderr, flush=True)
+        detections = await self._detections(detector, root, publish=True)
+        self._checks = 0
+        self._active = (root, detector, detections[c.train_raw])
+        try:
+            turn = await self.worker.run_turn(self._prompt(prompt, feedback))
+        finally:
+            self._active = None
+        record = {"round": index, "agent": _turn_metrics(turn), "self_checks": self._checks,
+                  "model_before_sha256": detector.sha256, "validation_raw_sha256": self._inputs[c.validation_raw],
+                  "predictions_sha256": {name: detections[raw]["predictions_sha256"]
+                      for name, raw in (("train", c.train_raw), ("validation", c.validation_raw))}}
+        code, validation = root / "code", root / "validation"
+        try:
+            record["code_sha256"] = snapshot_code(self.workdir, code)
+            old = await self._evaluate(index, code, detector, root, detections)
+            # This is the only review stream allowed to mutate training evidence.
+            evidence = self.ledger.update(index, validation / "agent_reviews.csv",
+                                          validation / "repaired", root / "evidence")
+            chosen = await self._compare(old, evidence, root, record)
+        except _REPLAY_ERRORS as exc:
+            if not selection.valid(detector):
+                detector = self.initial
+            selection.submit()
+            record.update(pipeline_status="INVALID", error_type=type(exc).__name__)
+            feedback = {"round": index, "pipeline_status": "INVALID", "error_type": type(exc).__name__,
+                        "required_action": "请复核两阶段脚本、原始行列坐标和复核表。按参考目录的相对路径、列名和顺序输出，再用 train_self_check() 检查。"}
+            if isinstance(exc, InvalidTrain):
+                feedback["train"] = exc.feedback
+        else:
+            detector, review = chosen.pair.detector, chosen.review
+            feedback = public_feedback_from_equal_weight_report(chosen.val, round_index=index,
+                best_score=selection.best.score, promoted=record["promoted"], restored_best=False)
+            feedback.update(train_score=_score(chosen.train), train_passed=True, train=train_feedback(chosen.train),
+                            pseudo_count=record["pseudo_count"], review_outcomes=review["review_outcomes"],
+                            charttime_coverage=review["charttime_coverage"],
+                            detector_updated=detector.sha256 != record["model_before_sha256"])
+            record.update(pipeline_status="VALID", combined_predictions=review["combined_predictions"],
+                          review_report=str(Path(review["combined_predictions"]).parent / "report.json"),
+                          train_score=_score(chosen.train), val_score=chosen.pair.score,
+                          scored_model_bundle=str(detector.path), detector_updated=feedback["detector_updated"])
+        record.update(model_after_sha256=detector.sha256, stale=selection.stale,
+                      best_score=selection.best.score if selection.best else None,
+                      best_round=selection.best.index if selection.best else None)
+        _write(self.host / "selection.json", selection.history())
+        _write(root / "round.json", record)
+        _write(self.host / "public_feedback" / f"round_{index:04d}.json", feedback)
+        return detector, feedback
+
+    async def _freeze(self, reason: str) -> dict:
+        from workflow.graph_frozen import freeze_pipeline
+        selection, c = self.selection, self.config
+        final = self.host / "final_replay"
+        while selection.best:
+            best = selection.best
+            try:
+                if (_model_weight_hash(best.detector.path) != best.detector.sha256
+                        or tree_sha256(best.code) != best.code_hash):
+                    raise ValueError("selected model or code changed after scoring")
+                replay = await self._evaluate(best.index, best.code, best.detector, final)
+                if replay.pair.score != best.score or replay.pair.code_hash != best.code_hash:
+                    raise ValueError("selected combination did not reproduce the Val score")
+            except _REPLAY_ERRORS as exc:
+                selection.reject(best)
+                _write(self.host / "selection.json", selection.history())
+                final.mkdir(exist_ok=True)
+                _write(final / "rejected.json", {"round": best.index, "model_sha256": best.detector.sha256,
+                                                "error_type": type(exc).__name__})
+                final.rename(self.host / f"rejected_replay_{len(selection.disqualified)}")
+                continue
+            frozen = freeze_pipeline(code_dir=best.code, model_bundle=best.detector.path,
+                output_dir=self.host / "reproducible_snapshot", embedding_model_dir=c.embedding_model_dir,
+                inference_config={"seed": c.seed, "batch_size": c.batch_size, "device": c.device})
+            if frozen["code_sha256"] != best.code_hash or frozen["model_sha256"] != best.detector.sha256:
+                raise RuntimeError("frozen artifacts do not match the selected pair")
+            report = {"status": "SUCCESS_REPRODUCIBLE", "frozen_manifest_sha256": frozen["frozen_manifest_sha256"],
+                "threshold": frozen["threshold"], "rounds": selection.rounds, "stop_reason": reason,
+                "best_score": best.score, "reproducible_score": replay.pair.score, "selected_code_round": best.index,
+                "selected_model_bundle": str(best.detector.path), "code_sha256": best.code_hash,
+                "reproducible_snapshot": frozen["frozen_package"], "model_sha256": best.detector.sha256,
+                "evidence_digest": best.detector.digest, "revoked_versions": len(selection.revoked),
+                "rejected_replays": len(selection.disqualified)}
+            _write(self.host / "run_report.json", report)
+            return report
+        raise RuntimeError("no valid and reproducible combination; no frozen package created")
+
     async def run(self, prompt: str) -> dict[str, Any]:
         self._prepare(prompt)
-        progress, feedback = HarnessProgress(), {}
-        model = self.config.model_bundle.resolve()
-        best = None
-        last_eligible = None
-        raw_identity = tree_sha256(self.config.validation_raw)
+        detector, feedback = self.initial, {}
         try:
             if self.worker is None:
                 self.worker = self._create_worker()
             await self.worker.start()
-            while not progress.stop_reason:
-                index = progress.round_index + 1
-                print(f"[Graph Val] round {index}/{self.config.max_rounds}: detect original Val", file=sys.stderr)
-                root = self.host / "rounds" / f"round_{index:04d}"
-                root.mkdir(parents=True)
-                detection = await self._detect(self.config.validation_raw, model, root / "detection")
-                _publish_predictions(self.workdir, Path(detection["predictions"]))
-                turn = await self.worker.run_turn(self._prompt(prompt, feedback))
-                code = root / "code"
-                record = {"round": index, "agent": _turn_metrics(turn), "scored_model_bundle": str(model), "model_before_sha256": detection["model_sha256"],
-                          "validation_raw_sha256": raw_identity}
-                try:
-                    snapshot_code(self.workdir, code)
-                    train_detection = await self._detect(self.config.train_raw, model, root / "train_detection")
-                    train_result, _ = await self._pipeline(code, self.config.train_raw, train_detection, root / "train")
-                    train_report = score_equal_weight_reference_directory(train_result, self.config.train_reference, self.train_keys)
-                    train_score = _score(train_report)
-                    train_passed = train_replay_passed(train_report)
-                    val_root = root / "validation"
-                    result, selected = await self._pipeline(code, self.config.validation_raw, detection,
-                                                           val_root, train_passed=train_passed)
-                    val_report = score_equal_weight_reference_directory(result, self.config.validation_gold, self.val_keys)
-                    val_score = _score(val_report)
-                except (ValueError, RuntimeError, OSError, KeyError, csv.Error) as exc:
-                    progress, _ = record_round_score(progress, 0, max_rounds=self.config.max_rounds,
-                        patience=self.config.patience, target_score=self.config.target_score, eligible_for_promotion=False)
-                    feedback = {"round": index, "pipeline_status": "INVALID", "error_type": type(exc).__name__,
-                                "required_action": "Replay both stages using schema v2. Check review coordinates, values and decisions; preserve rows and pass all Train examples."}
-                    record.update(pipeline_status="INVALID", error_type=type(exc).__name__, pseudo_count=0,
-                                  model_after_sha256=detection["model_sha256"])
-                    _write(root / "round.json", record)
-                    _write(self.host / "public_feedback" / f"round_{index:04d}.json", feedback)
-                    continue
-                if train_passed:
-                    last_eligible = ScoredCombination(index, model, code, val_score, detection["model_sha256"], tree_sha256(code))
-                    if best is None or val_score > best.score:
-                        best = last_eligible
-                print(f"[Graph Val] round {index}: pseudo samples={selected['accepted_count']}; adapting", file=sys.stderr)
-                if selected["accepted_count"] and not self.config.source_embedding_dir.is_dir():
-                    deadline = time.monotonic() + self.config.source_ready_timeout_seconds
-                    print("[Graph Val] waiting for verified source embeddings", file=sys.stderr, flush=True)
-                    while not self.config.source_embedding_dir.is_dir():
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
-                            raise RuntimeError("source embeddings did not become ready for adaptation")
-                        await asyncio.sleep(min(30, remaining))
-                adaptation = await asyncio.to_thread(
-                    self.backend.adapt, model, self.config.validation_raw, val_root / "repaired",
-                    Path(selected["pseudo_cells"]), root / "adapted_model",
-                )
-                if adaptation.get("status") not in {"SUCCESS", "SKIPPED_NO_PSEUDO"}:
-                    raise RuntimeError("detector adaptation did not complete")
-                model = Path(adaptation["model_bundle"]).resolve()
-                model_after = _model_weight_hash(model)
-                progress, decision = record_round_score(progress, val_score, max_rounds=self.config.max_rounds,
-                    patience=self.config.patience, target_score=self.config.target_score, eligible_for_promotion=train_passed)
-                feedback = public_feedback_from_equal_weight_report(val_report, round_index=index,
-                    best_score=max(progress.best_score, 0), promoted=decision.promoted, restored_best=False)
-                feedback.update(train_score=train_score, train_passed=train_passed, pseudo_count=selected["accepted_count"],
-                                review_outcomes=selected["review_outcomes"], charttime_coverage=selected["charttime_coverage"],
-                                detector_updated=adaptation["status"] == "SUCCESS")
-                record.update(combined_predictions=selected["combined_predictions"],
-                    review_report=str(val_root / "review" / "report.json"), pseudo_label_counts=selected["pseudo_counts"],
-                    pipeline_status="VALID", train_score=train_score, val_score=val_score,
-                    pseudo_count=selected["accepted_count"], adaptation_status=adaptation["status"], model_after_sha256=model_after,
-                    code_sha256=tree_sha256(code))
-                _write(root / "train_score.json", train_report)
-                _write(root / "val_score.json", val_report)
-                _write(root / "round.json", record)
-                _write(self.host / "public_feedback" / f"round_{index:04d}.json", feedback)
-            if best is None or last_eligible is None:
-                raise RuntimeError("no pipeline passed Train replay; no frozen package created")
-            if tree_sha256(self.config.validation_raw) != raw_identity:
-                raise RuntimeError("original Val input changed during execution")
-            # The last update may have produced weights that have never scored a Val round.
-            if model != last_eligible.model:
-                replay_error = None
-                try:
-                    last_score = await self._replay_score(model, last_eligible.code, self.host / "post_update_replay")
-                except (ValueError, RuntimeError, OSError, KeyError, csv.Error) as exc:
-                    last_score = None
-                    replay_error = type(exc).__name__
-                _write(self.host / "post_update_candidate.json", {
-                    "scored_model_bundle": str(model), "model_sha256": _model_weight_hash(model),
-                    "code_round": last_eligible.round_index, "code_sha256": last_eligible.code_hash,
-                    "eligible": last_score is not None, "val_score": last_score, "replay_error": replay_error})
-                if last_score is not None and last_score > best.score:
-                    best = ScoredCombination(last_eligible.round_index, model, last_eligible.code, last_score,
-                                             _model_weight_hash(model), last_eligible.code_hash)
-            if _model_weight_hash(best.model) != best.model_hash or tree_sha256(best.code) != best.code_hash:
-                raise RuntimeError("selected model or code changed after scoring")
-            final_score = await self._replay_score(best.model, best.code, self.host / "final_replay")
-            if final_score != best.score:
-                raise RuntimeError("selected combination did not reproduce its Train check and Val score")
-            from workflow.graph_frozen import freeze_pipeline
-            frozen = freeze_pipeline(code_dir=best.code, model_bundle=best.model, output_dir=self.host / "reproducible_snapshot",
-                                     embedding_model_dir=self.config.embedding_model_dir,
-                                     inference_config={"seed": self.config.seed, "batch_size": self.config.batch_size, "device": self.config.device})
-            report = {"status": "SUCCESS_REPRODUCIBLE", "rounds": progress.round_index, "stop_reason": progress.stop_reason,
-                "best_score": best.score, "reproducible_score": final_score, "selected_code_round": best.round_index,
-                "selected_model_bundle": str(best.model), "code_sha256": best.code_hash,
-                "reproducible_snapshot": frozen["frozen_package"], "model_sha256": best.model_hash}
-            _write(self.host / "run_report.json", report)
-            return report
+            while not (reason := self.selection.stop(self.config)):
+                detector, feedback = await self._round(prompt, feedback, detector)
+            return await self._freeze(reason)
         except BaseException as exc:
-            _write(self.host / "run_report.json", {"status": "FAILED", "rounds": progress.round_index,
-                "error_type": type(exc).__name__, "last_model_bundle": str(model), "last_model_sha256": _model_weight_hash(model)})
+            _write(self.host / "run_report.json", {"status": "FAILED", "rounds": self.selection.rounds,
+                "error_type": type(exc).__name__, "last_model_bundle": str(detector.path),
+                "last_model_sha256": detector.sha256})
             raise
         finally:
             if self.worker is not None:
                 await self.worker.close()
             if self.worker_log:
                 self.worker_log.close()
-
-    async def _replay_score(self, model: Path, code: Path, root: Path) -> float | None:
-        train_detect = await self._detect(self.config.train_raw, model, root / "train_detection")
-        train_result, _ = await self._pipeline(code, self.config.train_raw, train_detect, root / "train")
-        if not train_replay_passed(score_equal_weight_reference_directory(train_result, self.config.train_reference, self.train_keys)):
-            return None
-        val_detect = await self._detect(self.config.validation_raw, model, root / "detection")
-        result, _ = await self._pipeline(code, self.config.validation_raw, val_detect, root / "validation")
-        return _score(score_equal_weight_reference_directory(result, self.config.validation_gold, self.val_keys))
-
-
-@dataclass(frozen=True)
-class ScoredCombination:
-    round_index: int
-    model: Path
-    code: Path
-    score: float
-    model_hash: str
-    code_hash: str
 
 
 def _model_weight_hash(model: Path) -> str:

@@ -1,12 +1,14 @@
-"""Host-side cell review validation, combined decisions and training labels."""
+"""Validate reviews and combine flags. Only EvidenceLedger may authorize training."""
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
 import math
-from itertools import zip_longest
-from tempfile import TemporaryDirectory
+from graphlib import CycleError, TopologicalSorter
+from itertools import chain, zip_longest
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 
@@ -29,15 +31,6 @@ def _prediction_rows(path: Path):
             yield key, score, threshold, predicted
 
 
-def _predictions(path: Path) -> dict[tuple[str, int, str], dict[str, Any]]:
-    result = {}
-    for key, score, threshold, predicted in _prediction_rows(path):
-        if key in result:
-            raise ValueError("invalid or duplicate prediction coordinate")
-        result[key] = {"score": score, "threshold": threshold, "prediction": predicted}
-    return result
-
-
 def _csv_files(root: Path) -> dict[str, Path]:
     files = {}
     for p in sorted(root.rglob("*.csv")):
@@ -48,60 +41,6 @@ def _csv_files(root: Path) -> dict[str, Path]:
     if not files:
         raise ValueError("no CSV tables found")
     return files
-
-
-def select_pseudo_cells(*, raw_dir: Path, repaired_dir: Path,
-                        predictions_before: Path, predictions_after: Path,
-                        output_dir: Path, train_passed: bool) -> dict[str, Any]:
-    """Compare row-preserving tables and accept only confident, changed repairs.
-
-    `train_passed` is a host replay result, never a claim read from Agent output.
-    Actual old/new values stay in the host-private changes CSV, not the report.
-    """
-    raw, repaired = Path(raw_dir).resolve(), Path(repaired_dir).resolve()
-    originals, corrections = _csv_files(raw), _csv_files(repaired)
-    if originals.keys() != corrections.keys():
-        raise ValueError("repair changed the set of input tables")
-    before, after = _predictions(Path(predictions_before)), _predictions(Path(predictions_after))
-    if before.keys() != after.keys():
-        raise ValueError("repair prediction coordinates do not match")
-    output = Path(output_dir)
-    output.mkdir(parents=True, exist_ok=False)
-    pseudo_path, changes_path = output / "pseudo_cells.csv", output / "repair_changes.csv"
-    count = accepted = 0
-    with pseudo_path.open("w", encoding="utf-8", newline="") as pf, changes_path.open("w", encoding="utf-8", newline="") as cf:
-        pw = csv.DictWriter(pf, fieldnames=["table", "raw_row_index", "column", "label"])
-        cw = csv.DictWriter(cf, fieldnames=["table", "raw_row_index", "column", "old_value", "new_value", "accepted"])
-        pw.writeheader()
-        cw.writeheader()
-        for table, source in originals.items():
-            with source.open(encoding="utf-8-sig", newline="") as a, corrections[table].open(encoding="utf-8-sig", newline="") as b:
-                left, right = csv.DictReader(a), csv.DictReader(b)
-                if left.fieldnames != right.fieldnames or not left.fieldnames or len(set(left.fieldnames)) != len(left.fieldnames):
-                    raise ValueError("repair changed table columns")
-                for row_index, (old, new) in enumerate(zip_longest(left, right), start=1):
-                    if old is None or new is None:
-                        raise ValueError("repair changed table row count")
-                    if None in old or None in new or any(v is None for v in (*old.values(), *new.values())):
-                        raise ValueError("malformed CSV row")
-                    for column in left.fieldnames:
-                        if old[column] == new[column]:
-                            continue
-                        key = table, row_index, column
-                        count += 1
-                        teacher = after.get(key)
-                        trusted = bool(train_passed and before.get(key, {}).get("prediction") == 1 and teacher
-                                       and teacher["prediction"] == 0 and teacher["score"] <= .1)
-                        cw.writerow(dict(table=table, raw_row_index=row_index, column=column,
-                                         old_value=old[column], new_value=new[column], accepted=int(trusted)))
-                        if trusted:
-                            pw.writerow(dict(table=table, raw_row_index=row_index, column=column, label=0))
-                            accepted += 1
-    report = {"status": "SUCCESS" if train_passed else "TRAIN_CHECK_FAILED",
-              "changed_count": count, "accepted_count": accepted,
-              "pseudo_cells": str(pseudo_path.resolve()), "changes": str(changes_path.resolve())}
-    (output / "report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
-    return report
 
 
 _REVIEW_COLUMNS = ("table", "raw_row_index", "column", "decision",
@@ -130,7 +69,16 @@ def _load_reviews(path: Path) -> dict:
     return reviews
 
 
-def _paired_cells(raw: Path, repaired: Path):
+def _row_token(row):
+    return hashlib.blake2b(json.dumps(list(row.values()), ensure_ascii=False).encode(), digest_size=16).digest()
+
+
+def _paired_rows(raw: Path, repaired: Path):
+    """Validate raw alignment, including permutations disguised as reviewed edits.
+
+    Only changed rows need tokens. An exact swap or longer permutation forms a
+    cycle among their values. A one-way correction making a duplicate is legal.
+    """
     originals, corrections = _csv_files(raw), _csv_files(repaired)
     if originals.keys() != corrections.keys():
         raise ValueError("repair changed the set of input tables")
@@ -142,13 +90,43 @@ def _paired_cells(raw: Path, repaired: Path):
             columns = [name.strip() for name in header]  # Native graph column coordinates.
             if right.fieldnames != header or not columns or any(not name for name in columns) or len(set(columns)) != len(columns):
                 raise ValueError("invalid or changed repair table columns")
+            # Most changed rows in a full Test have only one successor.
+            # Store that edge directly rather than allocating a set per row.
+            changed, branches = {}, set()
             for index, (old, new) in enumerate(zip_longest(left, right), start=1):
                 if old is None or new is None:
                     raise ValueError("repair changed table row count")
                 if None in old or None in new or None in old.values() or None in new.values():
                     raise ValueError("malformed raw or repaired CSV row")
-                for name, column in zip(header, columns):
-                    yield (table, index, column), old[name], new[name]
+                if old != new:
+                    before, after = _row_token(old), _row_token(new)
+                    if changed.setdefault(before, after) != after:
+                        branches.add((before, after))
+                if header != columns:
+                    old, new = dict(zip(columns, old.values())), dict(zip(columns, new.values()))
+                yield table, index, old, new
+            graph = TopologicalSorter()
+            for before, after in chain(changed.items(), branches):
+                if after in changed:
+                    graph.add(after, before)
+            try:
+                graph.prepare()
+            except CycleError:
+                raise ValueError("repair permuted raw rows") from None
+
+
+def _paired_cells(raw: Path, repaired: Path):
+    for table, index, old, new in _paired_rows(raw, repaired):
+        for column in old:
+            yield (table, index, column), old[column], new[column]
+
+
+def _check_review(review, old, new):
+    decision, reported_old, reported_new, confirmed = review
+    if (reported_old, reported_new) != (old, new):
+        raise ValueError("review values do not match original and repaired cells")
+    if confirmed != (old != new) or (confirmed and decision != "error"):
+        raise ValueError("changed cell requires an explicit error decision and a confirmed repair")
 
 
 def _with_graph_flags(cells, predictions):
@@ -173,10 +151,11 @@ def _with_graph_flags(cells, predictions):
 
 def select_reviewed_cells(*, raw_dir: Path, repaired_dir: Path, predictions_before: Path,
                           reviews_path: Path, output_dir: Path, train_passed: bool | None) -> dict[str, Any]:
-    """Resolve explicit Agent decisions on the raw cells and select view-specific labels.
+    """Resolve explicit Agent reviews and graph flags on the original raw cells.
 
     Detection decisions apply to the input, including errors without a known repair.
-    Training is gated by Train replay. The raw graph decision never vetoes a review.
+    The legacy train_passed flag never authorizes labels. The host verifies
+    separate training evidence outside inference and frozen replay.
     """
     reviews = _load_reviews(Path(reviews_path))
     reviewed_count = len(reviews)
@@ -204,14 +183,12 @@ def select_reviewed_cells(*, raw_dir: Path, repaired_dir: Path, predictions_befo
             for key, old, new, graph_flag in _with_graph_flags(cells, predictions):
                 review = reviews.pop(key, None)
                 decision = "unreviewed"
-                confirmed = False
                 if review is not None:
-                    decision, reported_old, reported_new, confirmed = review
-                    if (reported_old, reported_new) != (old, new):
-                        raise ValueError("review values do not match original and repaired cells")
-                changed = old != new
-                if confirmed != changed or (changed and decision != "error"):
+                    _check_review(review, old, new)
+                    decision = review[0]
+                elif old != new:
                     raise ValueError("changed cell requires an explicit error decision and a confirmed repair")
+                changed = old != new
 
                 total += 1
                 changed_count += int(changed)
@@ -224,12 +201,6 @@ def select_reviewed_cells(*, raw_dir: Path, repaired_dir: Path, predictions_befo
                         outcome = "graph_error_confirmed" if graph_flag else "graph_miss_found"
                     else:
                         outcome = "graph_alarm_rejected" if graph_flag else "graph_clean_confirmed"
-                    if train_passed:
-                        pw.writerow([*key, "raw", flag])
-                        pseudo_counts["raw_" + decision] += 1
-                        if confirmed:
-                            pw.writerow([*key, "repaired", 0])
-                            pseudo_counts["repaired_clean"] += 1
                 else:
                     outcome = decision
                     if time_field:
@@ -248,7 +219,7 @@ def select_reviewed_cells(*, raw_dir: Path, repaired_dir: Path, predictions_befo
                 cw.writerow([*key, flag, source, graph_flag, int(changed), new if changed else ""])
         if reviews:
             raise ValueError("review references a missing raw cell")
-        status = "INFERENCE_ONLY" if train_passed is None else ("SUCCESS" if train_passed else "TRAIN_CHECK_FAILED")
+        status = "INFERENCE_ONLY"
         report = {"status": status,
                   "cell_count": total, "reviewed_count": reviewed_count, "changed_count": changed_count,
                   "accepted_count": sum(pseudo_counts.values()), "pseudo_counts": pseudo_counts,
