@@ -288,9 +288,9 @@ def _encode_target_values(nodes: Path, values: np.memmap, backend: EmbeddingBack
     values.flush()
 
 
-def prepare_target(*, raw_dir: Path, bundle_root: Path, bundle: dict[str, Any], output_dir: Path, embedding_backend: EmbeddingBackend | None, device: str, seed: int, batch_size: int, embedding_model_dir: str | Path | None = None) -> RuntimeGraph:
-    if batch_size < 1 or seed < 0:
-        raise CellRuntimeError("batch_size must be positive and seed nonnegative")
+def build_target_features(*, raw_dir: Path, bundle: dict[str, Any], output_dir: Path,
+                          embedding_backend: EmbeddingBackend | None, device: str, batch_size: int,
+                          embedding_model_dir: Path | None) -> None:
     backend = _backend_for(bundle, embedding_backend, device, embedding_model_dir)
     graph_dir = output_dir / "graph"
     try:
@@ -301,6 +301,23 @@ def prepare_target(*, raw_dir: Path, bundle_root: Path, bundle: dict[str, Any], 
     values = np.lib.format.open_memmap(output_dir / "value_embeddings.npy", mode="w+", dtype=np.float16, shape=(manifest["node_count"], dimension))
     values[:] = 0
     _encode_target_values(graph_dir / "nodes.jsonl", values, backend, batch_size)
+
+
+def prepare_target(*, raw_dir: Path, bundle_root: Path, bundle: dict[str, Any], output_dir: Path, embedding_backend: EmbeddingBackend | None, device: str, seed: int, batch_size: int, embedding_model_dir: str | Path | None = None, prepared_features: Path | None = None) -> RuntimeGraph:
+    if batch_size < 1 or seed < 0:
+        raise CellRuntimeError("batch_size must be positive and seed nonnegative")
+    features = prepared_features or output_dir
+    if prepared_features is None:
+        build_target_features(raw_dir=raw_dir, bundle=bundle, output_dir=output_dir,
+                              embedding_backend=embedding_backend, device=device, batch_size=batch_size,
+                              embedding_model_dir=embedding_model_dir)
+    graph_dir = features / "graph"
+    manifest = _json(graph_dir / "graph_manifest.json")
+    values = np.load(features / "value_embeddings.npy", mmap_mode="r", allow_pickle=False)
+    if (values.dtype != np.float16 or values.shape != (manifest["node_count"], bundle["architecture"]["input_dim"])
+            or manifest["schema"] != bundle["graph_schema"]
+            or _json(graph_dir / "relation_ids.json") != bundle["relations"]):
+        raise CellRuntimeError("target feature format or schema mismatch")
     count = manifest["observation_count"]
     arrays = {name: np.zeros(count, dtype=np.int64) for name in CellRecords.__dataclass_fields__}
     arrays["fold"].fill(-1)
@@ -309,19 +326,23 @@ def prepare_target(*, raw_dir: Path, bundle_root: Path, bundle: dict[str, Any], 
     with (graph_dir / "cell_observations.jsonl").open(encoding="utf-8") as handle:
         for index, line in enumerate(handle):
             cell = json.loads(line)
+            if index >= count or cell["observation_index"] != index:
+                raise CellRuntimeError("target graph coordinate order mismatch")
             for field in ["observation_index", "row_id", "value_node_id", "forward_edge_id", "reverse_edge_id"]:
                 arrays[field][index] = cell[field]
             arrays["relation_id"][index] = bundle["relations"][cell["relation"]]
             coords.append((cell["table"], int(cell["row_number"]), cell["column"]))
+    if len(coords) != count:
+        raise CellRuntimeError("incomplete target graph")
     return _graph_view(graph_dir, bundle_root, bundle, values, CellRecords(**arrays), seed=seed, coordinates=coords)
 
 
-def run_detection(*, raw_dir: str | Path, model_bundle: str | Path, output_dir: str | Path, embedding_backend: EmbeddingBackend | None = None, device: str = "cpu", seed: int = 666, batch_size: int = 64, embedding_model_dir: str | Path | None = None) -> dict[str, Any]:
+def run_detection(*, raw_dir: str | Path, model_bundle: str | Path, output_dir: str | Path, embedding_backend: EmbeddingBackend | None = None, device: str = "cpu", seed: int = 666, batch_size: int = 64, embedding_model_dir: str | Path | None = None, prepared_features: Path | None = None) -> dict[str, Any]:
     bundle_root = Path(model_bundle).expanduser().resolve()
     bundle, model = load_model_bundle(bundle_root, device=device)
     raw = Path(raw_dir).expanduser().resolve()
     output = _new_output(_isolated_output(output_dir, raw, bundle_root, *((embedding_model_dir,) if embedding_model_dir else ())))
-    data = prepare_target(raw_dir=raw, bundle_root=bundle_root, bundle=bundle, output_dir=output, embedding_backend=embedding_backend, device=device, seed=seed, batch_size=batch_size, embedding_model_dir=embedding_model_dir)
+    data = prepare_target(raw_dir=raw, bundle_root=bundle_root, bundle=bundle, output_dir=output, embedding_backend=embedding_backend, device=device, seed=seed, batch_size=batch_size, embedding_model_dir=embedding_model_dir, prepared_features=prepared_features)
     model.eval()
     count = 0
     with (output / "predictions.csv").open("w", encoding="utf-8", newline="") as handle:

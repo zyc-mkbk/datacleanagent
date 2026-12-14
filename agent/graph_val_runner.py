@@ -58,13 +58,20 @@ class GraphValConfig:
     source_ready_timeout_seconds: float = 0
     adaptation_enabled: bool = True
     benchmark_profile: str = ""
+    graph_cache_dir: Path | None = None
 
 
 class RGCNBackend:
     """The trainer receives only explicit source training assets and pseudo labels."""
     def __init__(self, config: GraphValConfig, *, embedding_backend: Any = None):
         from workflow.graph_val_cache import ValidationDetectionCache
-        self.cache = ValidationDetectionCache(config.experiment_dir / "host")
+        self.target_cache = None
+        if config.graph_cache_dir is not None:
+            from workflow.graph_target_cache import TargetCache
+            if embedding_backend is not None or config.embedding_model_dir is None:
+                raise ValueError("persistent target features require a local encoder snapshot")
+            self.target_cache = TargetCache(config)
+        self.cache = ValidationDetectionCache(config.experiment_dir / "host", self.target_cache)
         self.source = (config.source_graph_dir, config.source_supervision_dir, config.source_embedding_dir)
         self.inference = dict(embedding_backend=embedding_backend, embedding_model_dir=config.embedding_model_dir,
                               device=config.device, seed=config.seed, batch_size=config.batch_size)
@@ -81,7 +88,7 @@ class RGCNBackend:
         return run_adaptation(parent_bundle=parent_bundle, source_graph_dir=self.source[0],
             source_supervision_dir=self.source[1], source_embedding_dir=self.source[2],
             original_raw_dir=original_root, target_raw_dir=repaired_root, pseudo_cells=pseudo_cells, output_dir=output_dir,
-            expected_views=expected_views, **self.inference, **self.training)
+            expected_views=expected_views, target_cache=self.target_cache, **self.inference, **self.training)
 
 
 def _write(path: Path, payload: dict[str, Any]) -> None:
@@ -190,6 +197,8 @@ class GraphValidationRunner:
                     c.train_raw, c.train_reference, c.validation_raw, c.project_root / "skills", self.workdir, include_shell_state=True)
         for private in (c.validation_gold, c.source_graph_dir, c.source_supervision_dir, c.source_embedding_dir, c.model_bundle, c.evaluation_manifest, self.host):
             require_path_isolated(private, public, error_message="private/public path overlap")
+        if c.graph_cache_dir is not None:
+            require_path_isolated(c.graph_cache_dir, public, error_message="graph cache must stay host-only")
         self.val_keys = load_evaluation_manifest(c.evaluation_manifest, c.validation_gold)
         self.train_keys = load_evaluation_manifest(c.evaluation_manifest, c.train_reference)
         if type(c.adaptation_enabled) is not bool or c.benchmark_profile not in {"", "k29-1p6"}:

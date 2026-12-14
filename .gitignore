@@ -6,6 +6,7 @@ __pycache__/
 model_config.local.yaml
 .env
 runs/
+graph_cache/
 datasets/
 
 # Local data, private benchmark prompts and model assets

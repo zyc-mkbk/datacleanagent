@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import csv
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import hashlib
 import json
 import os
@@ -346,7 +346,9 @@ def test_twelve_tables_real_two_fits_from_seed_and_selfcheck(tmp_path, monkeypat
     config = GraphValConfig(project_root=root, experiment_dir=val, train_raw=dirty / "train/raw",
         train_reference=dirty / "train/reference", validation_raw=dirty / "validation/raw",
         validation_gold=dirty / "validation/reference", evaluation_manifest=manifest,
-        max_rounds=3, batch_size=8, benchmark_profile="k29-1p6", **make_source(tmp_path, schema))
+        max_rounds=3, batch_size=8, benchmark_profile="k29-1p6",
+        graph_cache_dir=tmp_path / "shared", device=os.environ.get("DCA_SYNTHETIC_DEVICE", "cpu"),
+        **make_source(tmp_path, schema))
     seed = hashlib.sha256((config.model_bundle / "weights.pt").read_bytes()).hexdigest()
     def scripted(runner):
         worker = TwelveTableWorker(runner.workdir)
@@ -378,7 +380,12 @@ def test_twelve_tables_real_two_fits_from_seed_and_selfcheck(tmp_path, monkeypat
         assert fit["optimizer_steps"] > 0 and len(fit["losses"]) == 2
         assert all(0 <= v < float("inf") for v in fit["losses"])
         for split in ("detection", "train_detection"):
-            assert read_json(path / "candidate" / split / "detection_report.json")["model_sha256"] == fit["model_sha256"]
+            candidate = read_json(path / "candidate" / split / "detection_report.json")
+            assert candidate["model_sha256"] == fit["model_sha256"]
+            assert candidate["feature_cache_hit"] and not candidate["prediction_cache_hit"]
+        assert read_json(path / "adapted_model/raw/feature_source.json")["cache_hit"]
+    assert not read_json(rounds[0] / "adapted_model/feature_source.json")["cache_hit"]
+    assert read_json(rounds[1] / "adapted_model/feature_source.json")["cache_hit"]
     assert hashlib.sha256((config.model_bundle / "weights.pt").read_bytes()).hexdigest() == seed
     final = read_json(val / "host/run_report.json")
     assert final["model_sha256"] == seed and final["selected_code_round"] == 1
@@ -395,6 +402,38 @@ def test_twelve_tables_real_two_fits_from_seed_and_selfcheck(tmp_path, monkeypat
     assert {p.relative_to(package).as_posix() for p in package.rglob("*.csv")} == set(columns)
     with zipfile.ZipFile(package / "graph_detection.zip") as archive:
         assert {"combined_predictions.csv", "summary.json"} <= set(archive.namelist())
+
+    # Simulate a new experiment: neither the encoder nor the detector can run.
+    from agent.graph_val_runner import RGCNBackend
+    def unexpected(*args, **kwargs):
+        raise AssertionError("unexpected recomputation")
+    monkeypatch.setattr("graph.cell_runtime.run_detection", unexpected)
+    monkeypatch.setattr("workflow.graph_target_cache.build_target_features", unexpected)
+    repeat = replace(config, experiment_dir=tmp_path / "repeat")
+    host = repeat.experiment_dir / "host"
+    backend = RGCNBackend(repeat)
+    for split, raw in (("train", config.train_raw), ("validation", config.validation_raw)):
+        result = backend.detect(raw, config.model_bundle, host / split)
+        assert result["feature_cache_hit"] and result["prediction_cache_hit"]
+        assert Path(result["predictions"]).parent == host / split
+    cache = backend.target_cache
+    with pytest.raises(ValueError, match="wrong raw split"):
+        cache.features(config.train_raw, config.model_bundle, "validation")
+    with pytest.raises(ValueError, match="overlaps"):
+        RGCNBackend(replace(config, graph_cache_dir=config.train_raw / "cache"))
+    # A changed input must miss, and a failed builder must leave no new entry.
+    extra = config.train_raw / "new.csv"
+    extra.write_text("id\n1\n")
+    with pytest.raises(AssertionError, match="unexpected recomputation"):
+        RGCNBackend(repeat).detect(config.train_raw, config.model_bundle, host / "changed")
+    assert len(list((cache.root / "train/features").glob("*/cache_manifest.json"))) == 1
+    assert not list((cache.root / "train/features").glob(".building-*"))
+    for layer, key, filename in (("predictions", "prediction_key", "predictions.csv"),
+                                 ("features", "feature_key", "value_embeddings.npy")):
+        item = config.graph_cache_dir / "validation" / layer / result[key] / filename
+        item.write_bytes(b"corrupted")
+        with pytest.raises(ValueError, match="checksum mismatch"):
+            RGCNBackend(repeat).detect(config.validation_raw, config.model_bundle, host / layer)
 
 
 @pytest.mark.skipif(os.environ.get("DCA_LIVE_SANDBOX_TEST") != "1",

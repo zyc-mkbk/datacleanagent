@@ -83,6 +83,7 @@ def run_adaptation(
     target_raw_dir: str | Path, pseudo_cells: str | Path, output_dir: str | Path,
     original_raw_dir: str | Path | None = None,
     expected_views: dict[str, str | None] | None = None,
+    target_cache: Any = None,
     embedding_backend: EmbeddingBackend | None = None, device: str = "cpu", epochs: int = 2,
     learning_rate: float = 3e-5, batch_size: int = 64, pseudo_weight: float = 0.25, seed: int = 666, embedding_model_dir: str | Path | None = None,
 ) -> dict[str, Any]:
@@ -131,9 +132,14 @@ def run_adaptation(
         # Keep the legacy post-repair graph and embedding locations in the output.
         feature_dir = output if view == "repaired" else output / "raw"
         feature_dir.mkdir(exist_ok=True)
+        prepared = None
+        if target_cache is not None:
+            prepared, hit = target_cache.features(Path(path), root, "validation" if view == "raw" else "repaired")
+            _write_json(feature_dir / "feature_source.json", {"feature_key": prepared.name, "cache_hit": hit})
         target = prepare_target(raw_dir=Path(path).expanduser().resolve(), bundle_root=root, bundle=bundle,
                                 output_dir=feature_dir, embedding_backend=embedding_backend, device=device,
-                                seed=seed, batch_size=batch_size, embedding_model_dir=embedding_model_dir)
+                                seed=seed, batch_size=batch_size, embedding_model_dir=embedding_model_dir,
+                                prepared_features=prepared)
         requested = {cells[i].coordinate for i in positions}
         lookup = {coordinate: index for index, coordinate in enumerate(target.coordinates) if coordinate in requested}
         try:

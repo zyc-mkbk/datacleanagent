@@ -16,7 +16,8 @@ def _prediction_hash(path: Path) -> str:
 
 
 class ValidationDetectionCache:
-    def __init__(self, host: Path):
+    def __init__(self, host: Path, persistent=None):
+        self.persistent = persistent
         self.host = host.resolve()
         self.records = {}
 
@@ -52,7 +53,10 @@ class ValidationDetectionCache:
                 raise ValueError("cached graph prediction digest mismatch")
             output.mkdir(mode=0o700, parents=True)
         else:
-            report = run_detection(**kwargs)
+            if self.persistent is not None:
+                report = self.persistent.detect(run_detection, identity, kwargs)
+            else:
+                report = run_detection(**kwargs)
             path = Path(report["predictions"])
             if report.get("status") != "SUCCESS" or path != output / "predictions.csv":
                 raise ValueError("incomplete detection cannot enter the validation cache")

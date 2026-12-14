@@ -13,7 +13,7 @@ from agent.terminal import run_with_terminal_signals
 def load_config(path: Path) -> GraphValConfig:
     data = json.loads(path.read_text(encoding="utf-8"))
     path_keys = {"project_root", "experiment_dir", "train_raw", "train_reference", "validation_raw", "validation_gold",
-                 "evaluation_manifest", "model_bundle", "source_graph_dir", "source_supervision_dir", "source_embedding_dir", "embedding_model_dir"}
+                 "evaluation_manifest", "model_bundle", "source_graph_dir", "source_supervision_dir", "source_embedding_dir", "embedding_model_dir", "graph_cache_dir"}
     data.setdefault("project_root", str(Path(__file__).resolve().parents[1]))
     for name in path_keys & data.keys():
         if data[name] is not None:
