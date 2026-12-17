@@ -1,6 +1,7 @@
 {
-  "experiment_dir": "../../runs/k29_mimicraw_1p6_rgcn/exp03/val",
+  "experiment_dir": "../../runs/k29_mimicraw_1p6_rgcn/exp04/val",
   "benchmark_profile": "k29-1p6",
+  "validation_clean_split": "../../datasets/常规数据集/K29_clean_eval_10_20_rest/val",
   "adaptation_enabled": true,
   "train_raw": "/Users/mac/PycharmProjects/datacleanagent/datasets/注入错误数据集/k29/K29_v2_rawerror_test1.6pct_4.2M_mimicrawerror/train/raw",
   "train_reference": "/Users/mac/PycharmProjects/datacleanagent/datasets/注入错误数据集/k29/K29_v2_rawerror_test1.6pct_4.2M_mimicrawerror/train/reference",

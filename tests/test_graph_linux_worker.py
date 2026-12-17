@@ -11,6 +11,7 @@ import unittest
 def check_worker(tmp_path):
     from agent.graph_linux_worker import build_linux_graph_worker_launch
     from agent.linux_graph_sandbox import worker_command
+    from agent.runtime import AGENTSCOPE_VERSION
     from agent.worker_client import JsonlWorkerClient, SandboxedWorkerConfig
 
     project = Path(__file__).resolve().parents[1]
@@ -36,7 +37,7 @@ def check_worker(tmp_path):
     asyncio.run(register())
     manifest, = workdir.glob(".agent_runs/*/run_manifest.json")
     registered = json.loads(manifest.read_bytes())
-    assert registered["agentscope_version"] == "2.0.4.post1"
+    assert registered["agentscope_version"] == AGENTSCOPE_VERSION
     assert {"Skill", "reset_tools", "TaskCreate", "TaskGet", "TaskList", "TaskUpdate"}.issubset(registered["tools"])
     assert len(registered["optional_tool_groups"]["literature"]) == 20
     mounts = json.loads(launch.profile_path.read_bytes())

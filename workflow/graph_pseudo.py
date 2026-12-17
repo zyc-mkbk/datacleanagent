@@ -9,7 +9,7 @@ from graphlib import CycleError, TopologicalSorter
 from itertools import chain, zip_longest
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any
+from typing import Any, NamedTuple
 
 
 def _prediction_rows(path: Path):
@@ -47,25 +47,93 @@ _REVIEW_COLUMNS = ("table", "raw_row_index", "column", "decision",
                    "original_value", "repaired_value", "repair_confirmed")
 
 
-def _load_reviews(path: Path) -> dict:
+_TRACE_COLUMNS = _REVIEW_COLUMNS + ("review_version", "rule_id", "trigger", "basis",
+                                    "check_result", "sources", "repair_sources")
+
+
+class ReviewFormatError(ValueError):
+    """Messages must be fixed strings without clinical data or file paths."""
+
+
+class Reviews(dict):
+    """Keep the original four-value review ABI separate from evidence metadata."""
+    def __init__(self, traced):
+        super().__init__()
+        self.version = 2 if traced else 1
+        self.traces = {}
+        self.required = set()
+
+
+class Trace(NamedTuple):
+    rule: str
+    trigger: str
+    basis: str
+    result: str
+    sources: tuple
+    repair_sources: tuple
+
+
+def _references(value, cell):
+    try:
+        items = json.loads(value)
+    except (ValueError, RecursionError):
+        raise ReviewFormatError("expected a JSON array of source cells") from None
+    if not isinstance(items, list):
+        raise ReviewFormatError("expected an array of source cells")
+    refs = set()
+    for item in items:
+        if (not isinstance(item, list) or len(item) != 3 or type(item[1]) is not int or item[1] < 1
+                or not all(isinstance(x, str) and x for x in (item[0], item[2]))):
+            raise ReviewFormatError("invalid source cell")
+        ref = tuple(item)
+        if ref == cell or ref in refs:
+            raise ReviewFormatError("self-reference or duplicate source")
+        refs.add(ref)
+    return tuple(sorted(refs))
+
+
+def _trace(row, cell):
+    decision = row["decision"]
+    basis = row["basis"]
+    if (row["review_version"] != "2" or not row["rule_id"].strip()
+            or not row["check_result"].strip() or row["trigger"] not in ("alarm", "rule", "both")
+            or basis not in {"clean": ("match",), "error": ("violation", "mismatch"),
+                             "uncertain": ("unknown",)}[decision]):
+        raise ReviewFormatError("invalid review version, rule, trigger, result or evidence type")
+    sources = _references(row["sources"], cell)
+    fixes = _references(row["repair_sources"], cell)
+    if basis in ("match", "mismatch") and not sources:
+        raise ReviewFormatError("comparison needs concrete source cells")
+    if fixes and row["repair_confirmed"] != "1":
+        raise ReviewFormatError("unexpected replacement evidence")
+    return Trace(row["rule_id"], row["trigger"], basis, row["check_result"], sources, fixes)
+
+
+def _load_reviews(path: Path, *, retain_traces=True) -> Reviews:
     if path.is_symlink() or not path.is_file():
-        raise ValueError("explicit cell review CSV is missing or is not a regular file")
-    reviews = {}
+        raise ReviewFormatError("explicit cell review CSV is missing or is not a regular file")
     with path.open(encoding="utf-8-sig", newline="") as handle:
         reader = csv.DictReader(handle, strict=True)
         fields = reader.fieldnames or []
-        if len(fields) != len(_REVIEW_COLUMNS) or set(fields) != set(_REVIEW_COLUMNS):
-            raise ValueError("invalid cell review columns")
+        if len(set(fields)) != len(fields) or set(fields) not in (set(_REVIEW_COLUMNS), set(_TRACE_COLUMNS)):
+            raise ReviewFormatError("invalid cell review columns")
+        reviews = Reviews("review_version" in fields)
         for row in reader:
             if None in row or None in row.values():
-                raise ValueError("malformed cell review row")
+                raise ReviewFormatError("malformed cell review row")
             key = (row["table"], int(row["raw_row_index"]), row["column"])
             if not key[0] or not key[2] or key[1] < 1 or key in reviews:
-                raise ValueError("invalid or duplicate review coordinate")
+                raise ReviewFormatError("invalid or duplicate review coordinate")
             decision = row["decision"]
             if decision not in ("error", "clean", "uncertain") or row["repair_confirmed"] not in ("0", "1"):
-                raise ValueError("invalid review decision or repair confirmation")
+                raise ReviewFormatError("invalid review decision or repair confirmation")
             reviews[key] = (decision, row["original_value"], row["repaired_value"], row["repair_confirmed"] == "1")
+            if reviews.version == 2:
+                trace = _trace(row, key)
+                if retain_traces:
+                    reviews.traces[key] = trace
+                reviews.required.update(trace.sources)
+                reviews.required.update(trace.repair_sources)
     return reviews
 
 
@@ -157,7 +225,7 @@ def select_reviewed_cells(*, raw_dir: Path, repaired_dir: Path, predictions_befo
     The legacy train_passed flag never authorizes labels. The host verifies
     separate training evidence outside inference and frozen replay.
     """
-    reviews = _load_reviews(Path(reviews_path))
+    reviews = _load_reviews(Path(reviews_path), retain_traces=False)
     reviewed_count = len(reviews)
     output = Path(output_dir).resolve()
     if output.exists():
@@ -181,6 +249,7 @@ def select_reviewed_cells(*, raw_dir: Path, repaired_dir: Path, predictions_befo
             cw.writerow(["table", "raw_row_index", "column", "prediction", "decision_source",
                          "graph_prediction", "repair_applied", "repaired_value"])
             for key, old, new, graph_flag in _with_graph_flags(cells, predictions):
+                reviews.required.discard(key)
                 review = reviews.pop(key, None)
                 decision = "unreviewed"
                 if review is not None:
@@ -217,10 +286,10 @@ def select_reviewed_cells(*, raw_dir: Path, repaired_dir: Path, predictions_befo
                 # Keep only changed values. The separate flag distinguishes a
                 # confirmed repair to an empty CSV field from an unchanged cell.
                 cw.writerow([*key, flag, source, graph_flag, int(changed), new if changed else ""])
-        if reviews:
-            raise ValueError("review references a missing raw cell")
+        if reviews or reviews.required:
+            raise ReviewFormatError("review or source references a missing raw cell")
         status = "INFERENCE_ONLY"
-        report = {"status": status,
+        report = {"status": status, "review_version": reviews.version,
                   "cell_count": total, "reviewed_count": reviewed_count, "changed_count": changed_count,
                   "accepted_count": sum(pseudo_counts.values()), "pseudo_counts": pseudo_counts,
                   "review_outcomes": outcomes, "charttime_coverage": coverage,

@@ -116,3 +116,44 @@ def test_invalid_inputs_fail_closed(sample, target, find, replacement, error):
     path.write_text(content.replace(find, replacement, 1))
     with pytest.raises(ValueError, match=error):
         score_split(dirty, clean, evidence=evidence)
+
+
+def test_round_feedback_only_exposes_rates_and_components(sample):
+    from scoring.graph_val_feedback import public_graph_feedback, score_validation_cells
+    dirty, clean, evidence = sample
+    cells = score_validation_cells(dirty / "raw", clean, evidence)
+    metrics = dict(schema_f1=1, key_structure_f1=0.98765, row_aligned_cell_f1=0.0,
+                   exact_row_f1=0.2341, private="secret-example")
+    report = dict(metrics=dict(metrics, composite_score=0.367),
+                  file_reports=[dict(relative_path="private/table.csv", status="ok",
+                                     metrics=dict(metrics, file_score=0.367, key_structure_f1=0.1111))])
+    feedback = public_graph_feedback(report, cells, round_index=2, best_score=0.4, promoted=False)
+    assert feedback["current_score"] == 0.367 and feedback["best_score"] == 0.4
+    assert feedback["score_components"] == dict(schema_f1=1, key_structure_f1=0.988,
+        row_aligned_cell_f1=0.0, exact_row_f1=0.234)
+    assert feedback["files"][0]["score_components"] == dict(feedback["score_components"], key_structure_f1=0.111)
+    assert feedback["error_metrics_status"] == "PASS"
+    assert feedback["error_detection"] == dict(precision=0.75, recall=0.6, f1=0.667)
+    assert feedback["error_repair"] == dict(precision=0.5, recall=0.4, f1=0.444)
+    assert all(word not in json.dumps(feedback) for word in
+               ("secret-example", "private/", "evidence_sha256", "raw_row_index", "dirty_value",
+                "injection_log", "scored_original_cells", str(dirty), "misrepair"))
+
+
+def test_optional_feedback_excludes_other_splits_and_preserves_missing_rates(sample):
+    from scoring.graph_val_feedback import public_graph_feedback, score_validation_cells
+    dirty, clean, evidence = sample
+    raw = dirty / "raw"
+    assert score_validation_cells(raw, None, evidence) == {"status": "NOT_CONFIGURED"}
+    for split in ("test", "train"):
+        with pytest.raises(ValueError, match="validation splits"):
+            score_validation_cells(dirty.parent / split / "raw", clean, evidence)
+        with pytest.raises(ValueError, match="validation splits"):
+            score_validation_cells(raw, clean.parent / split, evidence)
+    (dirty / "modification_log.csv").unlink()
+    cells = score_validation_cells(raw, clean, evidence)
+    assert cells["status"] == "UNAVAILABLE"
+    feedback = public_graph_feedback({"metrics": {}, "file_reports": []}, cells,
+                                     round_index=1, best_score=0, promoted=False)
+    assert feedback["error_detection"] == feedback["error_repair"] == dict(precision=None, recall=None, f1=None)
+    assert feedback["error_metrics_status"] == "UNAVAILABLE" and "error_type" not in feedback

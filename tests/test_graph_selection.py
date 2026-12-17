@@ -203,3 +203,45 @@ def test_training_rejects_a_swapped_evidence_view(tmp_path, changed):
     target.write_text("different version")
     with pytest.raises(ValueError, match="verified evidence"):
         _verify_views(checked, **paths)
+
+
+def test_published_alarm_changes_follow_visible_turns_not_worker_edits(tmp_path):
+    runner = stub(tmp_path)
+    runner.host.mkdir()
+    runner.workdir.mkdir()
+    c = runner.config
+    c.train_raw, c.validation_raw = tmp_path / "train", tmp_path / "val"
+
+    def turn(index, train, val):
+        root = runner.host / str(index)
+        root.mkdir()
+        data = {raw: {"predictions": source, "predictions_sha256": hashlib.sha256(source.read_bytes()).hexdigest()}
+                for raw, source in ((c.train_raw, train), (c.validation_raw, val))}
+        runner._publish_inputs(root, data)
+
+    a = combination(1, runner.initial, 0, flags=(1, 0)).predictions
+    b = combination(2, runner.initial, 0, flags=(0, 1)).predictions
+    same_flags = combination(3, runner.initial, 0, flags=(0, 1)).predictions
+    same_flags.write_text(same_flags.read_text().replace(",0,0.5,0", ",0.1,0.5,0"))
+    turn(1, a, b)
+    folder = runner.workdir / "inputs"
+    train, val = (folder / split / "alarm_changes.csv" for split in ("train", "validation"))
+    header = "table,raw_row_index,column,change"
+    assert train.read_text().splitlines() == val.read_text().splitlines() == [header]
+    assert not runner._input_changes["train"]["has_previous"]
+    train.with_name("predictions.csv").write_text("stale worker data")
+    val.unlink()
+    val.symlink_to(b)
+    previous = b.read_bytes()
+    turn(2, b, a)
+    assert not val.is_symlink() and previous == b.read_bytes()
+    assert train.read_text().splitlines() == [header, "admissions,1,value,removed", "admissions,2,value,added"]
+    assert val.read_text().splitlines() == [header, "admissions,1,value,added", "admissions,2,value,removed"]
+    assert runner._input_changes["validation"] == {"has_previous": True, "added": 1, "removed": 1}
+    turn(3, same_flags, a)
+    assert train.read_text().splitlines() == val.read_text().splitlines() == [header]
+    assert runner._input_changes["train"] == {"has_previous": True, "added": 0, "removed": 0}
+    same_flags.write_text("corrupted host copy")
+    with pytest.raises(ValueError, match="previously published"):
+        turn(4, a, b)
+    assert train.read_text().splitlines() == val.read_text().splitlines() == [header]

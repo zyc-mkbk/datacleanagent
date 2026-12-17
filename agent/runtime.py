@@ -4,8 +4,9 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
-import re
+import logging
 import os
+import re
 import sys
 import time
 import uuid
@@ -44,18 +45,14 @@ from agentscope.tool import (
     Toolkit, ToolBase, ToolChunk, Write,
 )
 from agentscope.workspace import LocalWorkspace
-from jsonschema.exceptions import ValidationError as SchemaValidationError
-from pydantic import BaseModel, Field
 
 from lib.agent_runtime import create_openai_model_and_formatter, resolve_model_name
 from lib.literature_tools import literature_group
 from lib.reliable_local_backend import ReliableLocalBackend
 
 
-AGENTSCOPE_VERSION = "2.0.4.post1"
+AGENTSCOPE_VERSION = "2.0.12"
 M3_CONTEXT_SIZE = 512_000
-DCA_RESERVE_TOKENS = 16_384
-DCA_KEEP_RECENT_TOKENS = 20_000
 DCA_TOOL_RESULT_LIMIT = 4_000
 MODEL_SECRET_ENV_KEYS = ("OPENAI_API_KEY", "OPENAI_API_KEYS_JSON")
 
@@ -94,80 +91,6 @@ class Bash(Bash):
             timeout=timeout,
         ):
             yield chunk
-
-
-class CompressionSummary(BaseModel):
-    task_and_constraints: str = Field(
-        description="The original task, success criteria, and constraints.",
-    )
-    current_state: str = Field(
-        description="Completed work, current phase, and latest valid result.",
-    )
-    verified_findings_and_evidence: str = Field(
-        description="Verified findings with commands, files, counts, or other evidence.",
-    )
-    failed_attempts_and_counterexamples: str = Field(
-        description="Rejected approaches, failures, and counterexamples not to repeat.",
-    )
-    files_read: str = Field(description="Important files read, with accurate paths.")
-    files_created_or_modified: str = Field(
-        description="Files created or modified and what changed.",
-    )
-    key_commands: str = Field(
-        description="Important commands already run and their observed outcomes.",
-    )
-    artifacts_and_paths: str = Field(
-        description="Scripts, outputs, reports, and other artifacts needed to continue.",
-    )
-    unresolved_work: str = Field(description="Open problems and uncertainties.")
-    next_steps: str = Field(description="Concrete next actions in priority order.")
-
-
-DCA_COMPRESSION_PROMPT = """\
-<system-hint>
-The context must be compacted so the coding agent can continue without restarting.
-Create an evidence-grounded continuation summary. Preserve the original task and
-constraints, verified findings, failed approaches and counterexamples, exact file
-paths, files read or changed, key commands and outcomes, current artifacts,
-unresolved work, and concrete next steps. Carry forward still-valid facts from any
-previous summary. Do not invent evidence or promote hypotheses to conclusions.
-</system-hint>
-"""
-
-
-DCA_COMPRESSION_TEMPLATE = """\
-<system-info>
-# Task and constraints
-{task_and_constraints}
-
-# Current state
-{current_state}
-
-# Verified findings and evidence
-{verified_findings_and_evidence}
-
-# Failed attempts and counterexamples
-{failed_attempts_and_counterexamples}
-
-# Files read
-{files_read}
-
-# Files created or modified
-{files_created_or_modified}
-
-# Key commands
-{key_commands}
-
-# Artifacts and paths
-{artifacts_and_paths}
-
-# Unresolved work
-{unresolved_work}
-
-# Next steps
-{next_steps}
-</system-info>
-"""
 
 
 DCA_SYSTEM_PROMPT = """\
@@ -353,7 +276,18 @@ class ReasoningRetryMiddleware(MiddlewareBase):
                 if is_context_overflow(exc) and not overflow_retried:
                     overflow_retried = True
                     self._notify("context_overflow", 0.0, exc)
-                    await agent.force_compress_context()
+                    # The provider can reject a request before the local estimate
+                    # reaches the normal threshold. Force one native compression
+                    # for this retry only, without changing future triggers.
+                    cfg = agent.context_config
+                    size = agent.model.context_size
+                    count = await agent.model.count_tokens(messages=agent.state.context, tools=None)
+                    trigger = min(cfg.trigger_ratio, max(1, count - 1) / size)
+                    await agent.compress_context(context_config=cfg.model_copy(update={
+                        "trigger_ratio": trigger,
+                        "reserve_ratio": min(cfg.reserve_ratio, trigger / 2),
+                        "context_buffer_ratio": 0.0,
+                    }))
                     continue
                 if (
                     _is_transient_connection_error(exc)
@@ -422,32 +356,6 @@ class DataCleanAgentConfig:
 
 
 @dataclass(frozen=True)
-class CompressionPolicy:
-    context_size: int = M3_CONTEXT_SIZE
-    reserve_tokens: int = DCA_RESERVE_TOKENS
-    keep_recent_tokens: int = DCA_KEEP_RECENT_TOKENS
-
-    @classmethod
-    def for_context(cls, context_size: int) -> "CompressionPolicy":
-        return cls(
-            context_size=context_size,
-            reserve_tokens=min(DCA_RESERVE_TOKENS, max(1, context_size // 8)),
-            keep_recent_tokens=min(DCA_KEEP_RECENT_TOKENS, max(1, context_size // 5)),
-        )
-
-    @property
-    def trigger_tokens(self) -> int:
-        return self.context_size - self.reserve_tokens
-
-    @property
-    def keep_recent_ratio(self) -> float:
-        return self.keep_recent_tokens / self.context_size
-
-    def should_compress(self, token_count: int) -> bool:
-        return token_count >= self.trigger_tokens
-
-
-@dataclass(frozen=True)
 class AgentTurnResult:
     status: str
     text: str
@@ -468,17 +376,25 @@ class AgentTurnResult:
     skills_read: dict[str, int] = field(default_factory=dict)
 
 
-def create_context_config(policy: CompressionPolicy | None = None) -> ContextConfig:
-    policy = policy or CompressionPolicy()
-    return ContextConfig(
-        # Let AgentScope compact when the outer token threshold fires.
-        trigger_ratio=min(0.8999, (policy.trigger_tokens - 0.5) / policy.context_size),
-        reserve_ratio=policy.keep_recent_ratio,
-        compression_prompt=DCA_COMPRESSION_PROMPT,
-        summary_template=DCA_COMPRESSION_TEMPLATE,
-        summary_schema=CompressionSummary.model_json_schema(),
-        tool_result_limit=DCA_TOOL_RESULT_LIMIT,
-    )
+def create_context_config() -> ContextConfig:
+    # Keep the project limit for a single tool result. Compression is native.
+    return ContextConfig(tool_result_limit=DCA_TOOL_RESULT_LIMIT)
+
+
+def _compression_settings(agent: Agent) -> dict[str, Any]:
+    config = agent.context_config
+    size = int(agent.model.context_size)
+    trigger = int(config.trigger_ratio * size)
+    return {
+        "mode": "agentscope_native",
+        "context_size": size,
+        "trigger_ratio": config.trigger_ratio,
+        "trigger_tokens": trigger,
+        "reserve_tokens": size - trigger,
+        "keep_recent_tokens": int(config.reserve_ratio * size),
+        "fallback_to_truncation": config.compression_fallback_to_truncation,
+        "summary_fields": config.summary_schema.get("required", []),
+    }
 
 
 def make_model():
@@ -570,110 +486,55 @@ def build_toolkit(
     )
 
 
-class CompactionAgent(Agent):
-    """AgentScope Agent with a fixed-token compaction trigger."""
+class CompressionAudit(MiddlewareBase):
+    """Observe AgentScope compression without generating or validating summaries."""
 
-    def __init__(self, *args: Any, compression_policy: CompressionPolicy, **kwargs: Any) -> None:
-        super().__init__(*args, **kwargs)
-        self.compression_policy = compression_policy
-        self.on_compaction = None
+    def __init__(self, emit: Callable[[dict[str, Any]], None]) -> None:
+        self.emit = emit
 
-    async def compress_context(
-        self,
-        context_config: ContextConfig | None = None,
-        instructions: Any | None = None,
-    ) -> None:
-        kwargs = await self._prepare_model_input()
-        estimated_tokens = await self.model.count_tokens(**kwargs)
-        if not self.compression_policy.should_compress(int(estimated_tokens)):
+    async def on_compress_context(self, agent: Agent, input_kwargs: dict, next_handler: Any) -> None:
+        before = agent.state.context
+        config = input_kwargs.get("context_config") or agent.context_config
+        start = {
+            "event": "compression_start",
+            "reason": "threshold" if config is agent.context_config else "context_overflow",
+            "messages_before": len(before),
+            "trigger_tokens": int(config.trigger_ratio * agent.model.context_size),
+            "started_at": datetime.now().isoformat(timespec="seconds"),
+        }
+
+        # AgentScope includes the rejected model response in schema errors.
+        # Redact exception arguments before the framework logs a fallback.
+        def safe_log(record: logging.LogRecord) -> bool:
+            args = record.args
+            if not isinstance(args, tuple) or record.funcName not in {
+                "generate_structured_output", "_compress_context_impl",
+            }:
+                return True
+            record.args = tuple(type(a).__name__ if isinstance(a, BaseException) else a for a in args)
+            # Use the SDK's estimate when logged, without counting a second time.
+            if record.funcName == "_compress_context_impl" and len(args) == 3 and args[0] == agent.name:
+                if isinstance(args[1], int) and args[2] == start["trigger_tokens"]:
+                    start["tokens_before"] = args[1]
+            return True
+
+        logger = logging.getLogger("as")
+        logger.addFilter(safe_log)
+        try:
+            await next_handler(**input_kwargs)
+        finally:
+            logger.removeFilter(safe_log)
+
+        # The hook also runs below threshold. Native compression replaces
+        # the context list only after the offloader has persisted old messages.
+        if agent.state.context is before:
             return
-        await self._run_compaction(
-            context_config or self.context_config,
-            instructions,
-            estimated_tokens=int(estimated_tokens),
-            reason="threshold",
-        )
-
-    async def force_compress_context(self) -> None:
-        """Compress once even when local estimation missed a server overflow."""
-        kwargs = await self._prepare_model_input()
-        estimated_tokens = int(await self.model.count_tokens(**kwargs))
-        trigger_ratio = max(
-            1e-9,
-            min(0.8999, (max(estimated_tokens, 1) - 0.5) / self.model.context_size),
-        )
-        forced_config = self.context_config.model_copy(
-            update={"trigger_ratio": trigger_ratio},
-        )
-        await self._run_compaction(
-            forced_config,
-            None,
-            estimated_tokens=estimated_tokens,
-            reason="context_overflow",
-        )
-
-    async def _run_compaction(
-        self,
-        context_config: ContextConfig,
-        instructions: Any | None,
-        *,
-        estimated_tokens: int,
-        reason: str,
-    ) -> None:
-        if self.on_compaction is not None:
-            self.on_compaction(
-                {
-                    "event": "compression_start",
-                    "reason": reason,
-                    "tokens_before": estimated_tokens,
-                    "trigger_tokens": self.compression_policy.trigger_tokens,
-                    "started_at": datetime.now().isoformat(timespec="seconds"),
-                }
-            )
-        # AgentScope validates the structured response before replacing the context.
-        # Retry from that same context and never put rejected model output in logs.
-        config = context_config
-        max_attempts = 3
-        for attempt in range(1, max_attempts + 1):
-            try:
-                await super().compress_context(context_config=config, instructions=instructions)
-                break
-            except SchemaValidationError as error:
-                required = context_config.summary_schema.get("required", [])
-                fields = [field for field in required if field in error.absolute_path]
-                if error.validator == "required" and isinstance(error.instance, dict):
-                    fields = [field for field in required if field not in error.instance]
-                diagnostic = f"{error.validator} check on {', '.join(fields) or 'summary'}"
-                if attempt == max_attempts:
-                    raise RuntimeError(
-                        f"Invalid compression summary after {attempt} attempts ({diagnostic})"
-                    ) from None
-                config = context_config.model_copy(update={
-                    "compression_prompt": (
-                        f"{context_config.compression_prompt}\nThe previous summary failed the "
-                        f"{diagnostic}. Include all required fields ({', '.join(required)}) "
-                        "with their declared types. For string fields, write a plain string, "
-                        "including when listing files or describing unavailable evidence."
-                    )
-                })
-                if self.on_compaction is not None:
-                    self.on_compaction({
-                        "event": "compression_retry",
-                        "reason": "invalid_summary_schema",
-                        "fields": fields,
-                        "validator": error.validator,
-                        "next_attempt": attempt + 1,
-                        "created_at": datetime.now().isoformat(timespec="seconds"),
-                    })
-        if self.on_compaction is not None:
-            self.on_compaction(
-                {
-                    "event": "compression_end",
-                    "reason": reason,
-                    "tokens_before": estimated_tokens,
-                    "finished_at": datetime.now().isoformat(timespec="seconds"),
-                }
-            )
+        self.emit(start)
+        self.emit({
+            "event": "compression_end",
+            "messages_after": len(agent.state.context),
+            "finished_at": datetime.now().isoformat(timespec="seconds"),
+        })
 
 
 class _Tee:
@@ -700,8 +561,7 @@ class DataCleanAgentRuntime:
         self.config = config.normalized()
         self.train_self_check: TrainCheck | None = None
         self.output = output or sys.stdout
-        self.compression_policy = CompressionPolicy()
-        self.agent: CompactionAgent | None = None
+        self.agent: Agent | None = None
         self.workspace: LocalWorkspace | None = None
         self.run_dir: Path | None = None
         self._transcript_handle: TextIO | None = None
@@ -718,7 +578,8 @@ class DataCleanAgentRuntime:
         installed = version("agentscope")
         if installed != AGENTSCOPE_VERSION:
             raise RuntimeError(
-                f"DataCleanAgentRuntime requires agentscope=={AGENTSCOPE_VERSION}; installed={installed}",
+                f"DataCleanAgentRuntime requires agentscope=={AGENTSCOPE_VERSION}, "
+                f"installed={installed}. Activate the project's .venv first.",
             )
         run_id = (
             datetime.now().strftime("%Y%m%d_%H%M%S_%f")
@@ -752,12 +613,11 @@ class DataCleanAgentRuntime:
         )
         tool_schemas = await toolkit.get_tool_schemas()
         model = make_model()
-        self.compression_policy = CompressionPolicy.for_context(model.context_size)
         scrub_model_secrets_from_environment()
         system_prompt = DCA_SYSTEM_PROMPT
         if self.config.task_system_prompt:
             system_prompt += "\n" + self.config.task_system_prompt
-        self.agent = CompactionAgent(
+        self.agent = Agent(
             name="Data Clean Agent",
             system_prompt=system_prompt,
             model=model,
@@ -768,17 +628,16 @@ class DataCleanAgentRuntime:
             offloader=self.workspace,
             middlewares=[
                 ReasoningRetryMiddleware(on_retry=self._record_retry),
+                CompressionAudit(self._record_compaction),
             ],
             model_config=ModelConfig(max_retries=0),
-            context_config=create_context_config(self.compression_policy),
+            context_config=create_context_config(),
             react_config=ReActConfig(
                 max_iters=self.config.max_iters,
                 stop_on_reject=False,
                 interruption_raise_cancelled_error=True,
             ),
-            compression_policy=self.compression_policy,
         )
-        self.agent.on_compaction = self._record_compaction
         if hasattr(model, "on_failover"):
             model.on_failover = self._record_model_failover
         self._started_at = datetime.now().isoformat(timespec="seconds")
@@ -804,7 +663,7 @@ class DataCleanAgentRuntime:
                     for group in toolkit.tool_groups if group.name != "basic"
                 },
                 "permission_mode": "BYPASS_PROMPT_CONSTRAINT_ONLY",
-                "compression": asdict(self.compression_policy),
+                "compression": _compression_settings(self.agent),
             },
         )
         self._write_report()
@@ -819,11 +678,9 @@ class DataCleanAgentRuntime:
         if self._stream is not None:
             if event["event"] == "compression_start":
                 self._line(
-                    f"[Compression Start] tokens={event['tokens_before']} "
+                    f"[Compression Start] tokens={event.get('tokens_before', 'unknown')} "
                     f"trigger={event['trigger_tokens']}",
                 )
-            elif event["event"] == "compression_retry":
-                self._line(f"[Compression Retry] invalid_summary_schema attempt={event['next_attempt']}")
             elif event["event"] == "compression_end":
                 self._line("[Compression End]")
 
@@ -1048,11 +905,7 @@ class DataCleanAgentRuntime:
                     "name": str(getattr(model, "model", "")),
                     "context_size": int(getattr(model, "context_size", M3_CONTEXT_SIZE)),
                 },
-                "compression": {
-                    "trigger_tokens": self.compression_policy.trigger_tokens,
-                    "reserve_tokens": self.compression_policy.reserve_tokens,
-                    "keep_recent_tokens": self.compression_policy.keep_recent_tokens,
-                },
+                "compression": _compression_settings(self.agent) if self.agent else {},
                 "turns": self._turns,
             },
         )

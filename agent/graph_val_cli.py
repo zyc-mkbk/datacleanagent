@@ -13,7 +13,8 @@ from agent.terminal import run_with_terminal_signals
 def load_config(path: Path) -> GraphValConfig:
     data = json.loads(path.read_text(encoding="utf-8"))
     path_keys = {"project_root", "experiment_dir", "train_raw", "train_reference", "validation_raw", "validation_gold",
-                 "evaluation_manifest", "model_bundle", "source_graph_dir", "source_supervision_dir", "source_embedding_dir", "embedding_model_dir", "graph_cache_dir"}
+                 "evaluation_manifest", "model_bundle", "source_graph_dir", "source_supervision_dir", "source_embedding_dir", "embedding_model_dir", "graph_cache_dir",
+                 "validation_clean_split"}
     data.setdefault("project_root", str(Path(__file__).resolve().parents[1]))
     for name in path_keys & data.keys():
         if data[name] is not None:
@@ -31,7 +32,9 @@ def main() -> int:
     prompt = args.prompt_file.read_text(encoding="utf-8")
     report, received = asyncio.run(run_with_terminal_signals(GraphValidationRunner(config).run(prompt)))
     print(json.dumps(report, ensure_ascii=False, indent=2))
-    return 128 + int(received) if received else 0
+    if received:
+        return 128 + int(received)
+    return 0 if report["status"] == "SUCCESS_REPRODUCIBLE" else 1
 
 
 if __name__ == "__main__":

@@ -1,94 +1,172 @@
 import asyncio
+import io
 import json
+import logging
 
 import httpx
 import pytest
+from agentscope.agent import Agent, ContextConfig
 from agentscope.credential import OpenAICredential
 from agentscope.event import (
     ModelCallEndEvent, ModelCallStartEvent, TextBlockDeltaEvent, ToolResultEndEvent,
 )
 from agentscope.formatter import OpenAIChatFormatter
 from agentscope.message import TextBlock, ToolCallBlock, UserMsg
-from agentscope.model import ChatResponse, FinishedReason, OpenAIChatModel
+from agentscope.model import ChatResponse, FinishedReason
 from agentscope.permission import PermissionContext, PermissionMode
 from agentscope.state import AgentState
 
-from agent.runtime import (
-    CompactionAgent, CompressionPolicy, CompressionSummary,
-    ReasoningRetryMiddleware, build_toolkit, create_context_config,
-)
+from agent import runtime
+from agent.runtime import ReasoningRetryMiddleware
+from lib.agent_runtime import ManagedOpenAIChatModel
+
+
+def _is_summary(kwargs):
+    return any(t["function"]["name"] == "generate_structured_output" for t in kwargs.get("tools") or [])
+
+
+def _model():
+    return ManagedOpenAIChatModel(
+        credential=OpenAICredential(api_key="offline", base_url="https://example.invalid/v1"),
+        model="offline", context_size=runtime.M3_CONTEXT_SIZE, formatter=OpenAIChatFormatter(),
+        stream=False, max_retries=0,
+    )
 
 
 @pytest.fixture
 def agent(tmp_path):
-    policy = CompressionPolicy()
-    model = OpenAIChatModel(
-        credential=OpenAICredential(api_key="offline", base_url="https://example.invalid/v1"),
-        model="offline", context_size=policy.context_size, formatter=OpenAIChatFormatter(), stream=False,
-    )
-    return CompactionAgent(
-        name="test", system_prompt="test", model=model, toolkit=build_toolkit(tmp_path),
+    model = _model()
+    yield Agent(
+        name="test", system_prompt="test", model=model, toolkit=runtime.build_toolkit(tmp_path),
         state=AgentState(permission_context=PermissionContext(mode=PermissionMode.BYPASS)),
         middlewares=[ReasoningRetryMiddleware(base_delay=0)],
-        compression_policy=policy, context_config=create_context_config(policy),
+        context_config=runtime.create_context_config(),
     )
+    asyncio.run(model.aclose())
 
 
-@pytest.mark.parametrize("invalid", ["missing_field", "object_in_string"])
-@pytest.mark.parametrize("recovers", [True, False])
-def test_summary_uses_original_context_until_schema_valid(agent, monkeypatch, invalid, recovers):
-    valid = dict.fromkeys(CompressionSummary.model_fields, "verified summary")
-    prompts = []
-    events = []
-    agent.on_compaction = events.append
-    original = "synthetic task evidence"
+@pytest.mark.parametrize("tokens,mode", [
+    (409_599, "below"),
+    (409_600, "valid"),
+    (496_434, "recover"),
+    (496_434, "missing"),
+    (496_434, "wrong_type"),
+    (None, "first_failure"),
+])
+def test_native_compression_continues(tmp_path, monkeypatch, tokens, mode):
+    """Exercise the production runtime, native schema and real offloader without an API."""
+    model = _model()
+    monkeypatch.setattr(runtime, "make_model", lambda: model)
+    for key in runtime.MODEL_SECRET_ENV_KEYS:
+        monkeypatch.delenv(key, raising=False)
+    worker = runtime.DataCleanAgentRuntime(runtime.DataCleanAgentConfig(tmp_path), output=io.StringIO())
+    config = ContextConfig()
+    fields = config.summary_schema["required"]
+    attempts = []
+    requests = []
+    marker = "synthetic-rejected-field"
+    valid = dict.fromkeys(fields, "verified summary")
+    previous = "" if mode == "first_failure" else "previous summary"
+    old = "older development history"
+    if tokens is None:
+        old += "x" * 1_740_000  # let the SDK count a real, long input
+    recent = "recent validation feedback"
 
-    async def token_count(*args, **kwargs):
-        return agent.compression_policy.trigger_tokens
+    async def token_count(messages, tools):
+        # Keep the most recent request, compress old history as one block.
+        return tokens if any(old in m.get_text_content() for m in messages) else 100
 
     async def fake_api(model_name, *, messages, **kwargs):
-        if "verified summary" in agent.state.summary:
-            assert any("verified summary" in msg.get_text_content() for msg in messages)
-            return ChatResponse(content=[TextBlock(text="continued current turn")], is_last=True)
-        assert any(original in msg.get_text_content() for msg in messages)
-        assert agent.state.summary == "previous summary"
-        prompts.append(messages[-1].get_text_content())
-        payload = valid.copy()
-        if len(prompts) == 1 or not recovers:
-            if invalid == "missing_field":
-                del payload["files_created_or_modified"]
-            else:
-                payload["files_read"] = {"private-test-value": 1}
-        return ChatResponse(content=[ToolCallBlock(
-            id="summary", name="generate_structured_output", input=json.dumps(payload),
-        )], is_last=True)
+        text = "\n".join(m.get_text_content() for m in messages)
+        if _is_summary(kwargs):
+            assert kwargs["tools"][0]["function"]["parameters"] == config.summary_schema
+            assert old in text and previous in text
+            attempts.append(kwargs.get("tool_choice"))
+            payload = valid.copy()
+            if mode in {"missing", "first_failure"} or (mode == "recover" and len(attempts) == 1):
+                payload.pop("next_steps")
+                payload["current_state"] = marker
+            elif mode == "wrong_type":
+                payload["current_state"] = {"invalid": marker}
+            return ChatResponse(content=[ToolCallBlock(
+                id="summary", name="generate_structured_output", input=json.dumps(payload),
+            )], is_last=True)
+        requests.append(text)
+        return ChatResponse(content=[TextBlock(text="continued")], is_last=True)
 
-    monkeypatch.setattr(agent.model, "count_tokens", token_count)
-    monkeypatch.setattr(agent.model, "_call_api", fake_api)
-    agent.state.summary = "previous summary"
-    task = UserMsg(name="user", content=original)
+    if tokens is not None:
+        monkeypatch.setattr(model, "count_tokens", token_count)
+    monkeypatch.setattr(model, "_call_api", fake_api)
+    native_logs = io.StringIO()
+    handler = logging.StreamHandler(native_logs)
+    log = logging.getLogger("as")
 
     async def exercise():
-        if recovers:
-            reply = await agent.reply(task)
-            assert reply.get_text_content() == "continued current turn"
-            assert "verified summary" in agent.state.summary
-        else:
-            with pytest.raises(RuntimeError, match="summary"):
-                await agent.reply(task)
-            assert agent.state.summary == "previous summary"
-            assert agent.state.context == [task]
+        await worker.initialize()
+        try:
+            assert type(worker.agent) is Agent
+            assert worker.agent.context_config == ContextConfig(tool_result_limit=4_000)
+            worker.agent.state.summary = previous
+            await worker.agent.observe(UserMsg(name="user", content=old))
+            result = await worker.run_turn(recent)
+            assert result.status == "SUCCESS" and result.text == "continued"
+            assert result.compactions == int(mode != "below")
+        finally:
+            await worker.close()
 
-    asyncio.run(exercise())
-    assert len(prompts) == (2 if recovers else 3)
-    assert agent.context_config.compression_prompt in prompts[0]
-    assert prompts[0] != prompts[1]
-    field = "files_created_or_modified" if invalid == "missing_field" else "files_read"
-    assert events[1]["fields"] == [field]
-    assert "private-test-value" not in prompts[1] + json.dumps(events)
-    kinds = [event["event"] for event in events]
-    assert kinds == (["compression_start", "compression_retry", "compression_end"] if recovers
-                     else ["compression_start", "compression_retry", "compression_retry"])
+    log.addHandler(handler)
+    try:
+        asyncio.run(exercise())
+    finally:
+        log.removeHandler(handler)
+    assert len(requests) == 1 and recent in requests[0] and marker not in requests[0]
+    audit = (worker.run_dir / "tool_audit.jsonl").read_text()
+    events = [json.loads(line)["event"] for line in audit.splitlines()]
+    assert marker not in native_logs.getvalue() + audit + worker.output.getvalue()
+    for file in ["run_manifest.json", "run_report.json"]:
+        spec = json.loads((worker.run_dir / file).read_text())["compression"]
+        assert spec["trigger_tokens"] == 409_600 and spec["keep_recent_tokens"] == 51_200
+        assert spec["fallback_to_truncation"] is True
+    if mode == "below":
+        assert not attempts and old in requests[0] and not events
+        return
+    assert "compression_start" in events and "compression_end" in events
+    assert old not in requests[0]
+    saved = list((worker.run_dir / "workspace").rglob("context.jsonl"))
+    assert len(saved) == 1 and old in saved[0].read_text()
+    if mode in {"missing", "wrong_type", "first_failure"}:
+        assert len(attempts) > 1 and previous in requests[0]
+        assert "verified summary" not in requests[0]
+        assert "Falling back to context truncation" in native_logs.getvalue()
+        if not previous:
+            assert "truncated" in requests[0] and "context.jsonl" in requests[0]
+    else:
+        assert len(attempts) == (2 if mode == "recover" else 1)
+        assert "verified summary" in requests[0]
+
+
+def test_provider_overflow_uses_native_compression_once(agent, monkeypatch):
+    attempts = []
+    cfg = agent.context_config.model_copy(deep=True)
+
+    async def fake_api(model_name, *, messages, **kwargs):
+        if _is_summary(kwargs):
+            attempts.append("compression")
+            payload = dict.fromkeys(cfg.summary_schema["required"], "short summary")
+            return ChatResponse(content=[ToolCallBlock(
+                id="summary", name="generate_structured_output", input=json.dumps(payload),
+            )], is_last=True)
+        attempts.append("request")
+        if len(attempts) == 1:
+            raise ValueError("context_length_exceeded")
+        assert any("short summary" in m.get_text_content() for m in messages)
+        return ChatResponse(content=[TextBlock(text="recovered")], is_last=True)
+
+    monkeypatch.setattr(agent.model, "_call_api", fake_api)
+    reply = asyncio.run(agent.reply(UserMsg(name="user", content="synthetic task" * 25000)))
+    assert reply.get_text_content() == "recovered"
+    assert attempts == ["request", "compression", "request"]
+    assert agent.context_config == cfg
 
 
 @pytest.mark.parametrize("error_type", [httpx.ReadError, httpx.ReadTimeout])

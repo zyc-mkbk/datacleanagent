@@ -1,4 +1,4 @@
-agentscope==2.0.4.post1
+agentscope==2.0.12
 pandas==2.3.3
 numpy==2.4.6
 httpx==0.28.1

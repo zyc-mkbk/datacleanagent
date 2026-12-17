@@ -1,7 +1,5 @@
-"""Host-only, independently checked Val evidence for a fresh fit from θ₀.
-
-No graph decisions, scores, converted tables or private answers enter this module.
-An Agent review nominates a cell. The host must separately establish its label.
+"""Host-only Val training ledger. New runs use versioned Agent evidence.
+Legacy proofs remain available to historical standalone audits.
 """
 from __future__ import annotations
 
@@ -10,13 +8,14 @@ import hashlib
 import json
 import re
 import shutil
-from collections import Counter
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from workflow.graph_pseudo import _check_review, _csv_files, _load_reviews, _paired_rows
+from workflow.graph_pseudo import (_check_review, _csv_files, _load_reviews, _paired_rows,
+                                   _paired_cells, _prediction_rows, _with_graph_flags)
 from workflow.graph_replay import tree_sha256
 
 _EVENTS = {"icu/chartevents", "icu/inputevents", "icu/outputevents",
@@ -80,6 +79,7 @@ class _Label:
     replacement: str | None
     witness_id: str | None
     version: int
+    sources: tuple[Cell, ...] = ()
 
 
 def _rebuild(raw: Path, out: Path, corrections: dict[Cell, str]):
@@ -96,11 +96,12 @@ def _rebuild(raw: Path, out: Path, corrections: dict[Cell, str]):
             rows, writer = csv.reader(inf, strict=True), csv.writer(outf)
             header = next(rows)
             writer.writerow(header)
-            column = [f.strip() for f in header].index("subject_id")
+            columns = [(i, name.strip()) for i, name in enumerate(header)]
             for index, row in enumerate(rows, 1):
-                key = (table, index, "subject_id")
-                if key in corrections:
-                    row[column] = corrections.pop(key)
+                for column, name in columns:
+                    key = (table, index, name)
+                    if key in corrections:
+                        row[column] = corrections.pop(key)
                 writer.writerow(row)
     if corrections:
         raise ValueError("verified repair missing from raw view")
@@ -120,7 +121,7 @@ class EvidenceLedger:
         self.root.mkdir(mode=0o700, parents=True, exist_ok=False)
         self.active: dict[Slot, _Label] = {}
         self.suspended: dict[Slot, int] = {}
-        self.seen_support: dict[tuple[str, str, str], int] = {}
+        self.seen_support: dict[tuple, int] = {}
         self.round = 0
 
     def _subject(self, table, index, row, reviews, *, allow_uncertain=False):
@@ -186,15 +187,155 @@ class EvidenceLedger:
             raise ValueError("review references a missing raw cell")
         return proofs, links, supports - ambiguous, invalidated
 
-    def update(self, round_index: int, reviews: Path, repaired: Path, output: Path) -> dict:
-        if type(round_index) is not int or round_index <= self.round:
-            raise ValueError("evidence updates must follow Val round order")
-        repaired, output = Path(repaired).resolve(strict=True), Path(output).resolve()
-        if output.exists() or any(output.is_relative_to(p) for p in (self.raw, repaired)):
-            raise ValueError("evidence output must be fresh and outside the input views")
-        if tree_sha256(self.raw) != self.raw_digest:
-            raise ValueError("original Val view changed")
-        decisions = _load_reviews(Path(reviews))
+    def _agent_step(self, decisions, repaired, predictions, turn):
+        """Resolve dependencies using original coordinates. Never consult target tables."""
+        active, paused, seen = self.active.copy(), self.suspended.copy(), self.seen_support.copy()
+        revoked = {}
+        audit = Counter(reviews=len(decisions), added=0, restored=0, conflicts=0,
+                        unsupported=0, unverified_repairs=0, duplicates=0,
+                        uncertain=sum(r[0] == "uncertain" for r in decisions.values()))
+        pending = set(decisions)
+        needed = set(decisions.required)
+        alarmed = set()
+        cells = _paired_cells(self.raw, repaired)
+        for cell, old, new, flag in _with_graph_flags(cells, _prediction_rows(predictions)):
+            if cell in pending:
+                _check_review(decisions[cell], old, new)
+                pending.remove(cell)
+            elif old != new:
+                raise ValueError("unreviewed change in evidence source")
+            if cell in needed:
+                needed.remove(cell)
+                if flag:
+                    alarmed.add(cell)
+        if pending or needed:
+            raise ValueError("missing review or source coordinate")
+        if decisions.version == 1:
+            # Old seven-column scripts are replayable but have no Agent evidence.
+            audit["legacy_without_basis"] = len(decisions)
+            return active, paused, seen, audit, revoked
+
+        def pause(slot, reason):
+            previous = active.pop(slot, None)
+            if previous:
+                revoked[previous.id] = reason
+                paused[slot] = turn
+                audit["conflicts"] += 1
+                if slot[3] == "raw":
+                    pause((*slot[:3], "repaired"), "raw_claim_withdrawn")
+
+        # Record disputes before considering candidates. A same-turn counterclaim
+        # cannot replace a withdrawn claim or serve as another claim's witness.
+        for cell, (decision, _, new, changed) in decisions.items():
+            if decision == "uncertain":
+                continue
+            raw, fix = (*cell, "raw"), (*cell, "repaired")
+            if raw in active and active[raw].label != int(decision == "error"):
+                pause(raw, "opposite_review")
+            elif changed and fix in active and active[fix].replacement != new:
+                pause(fix, "different_repair")
+
+        def supports(cell, refs):
+            # Follow the full chain of clean witnesses. A second alarm needs
+            # positive evidence of its own, independent of the target cell.
+            sources = set()
+            visiting = {cell}
+            stack = [(r, False) for r in refs]
+            while stack:
+                node, done = stack.pop()
+                if done:
+                    visiting.remove(node)
+                    sources.add(node)
+                    continue
+                if node in visiting:
+                    audit["circular"] += 1
+                    return None
+                if node in sources:
+                    continue
+                slot = (*node, "raw")
+                review = decisions.get(node)
+                if slot in paused or (slot in active and active[slot].label):
+                    audit["disputed_source"] += 1
+                    return None
+                if review:
+                    if review[0] != "clean":
+                        audit["disputed_source"] += 1
+                        return None
+                    nested = decisions.traces[node].sources
+                elif node in alarmed:
+                    audit["alarm_without_confirmation"] += 1
+                    return None
+                elif slot in active:
+                    # Preserve the provenance of an earlier clean decision, so
+                    # a later review cannot use it to prove its own premise.
+                    nested = active[slot].sources
+                else:
+                    nested = ()
+                visiting.add(node)
+                stack.append((node, True))
+                stack.extend((r, False) for r in nested)
+            return tuple(sorted(sources))
+
+        # Only a supported adverse finding invalidates dependent evidence.
+        # An undecided or unreviewed source by itself is not a retraction.
+        proofs = {}
+        invalid = {s[:3] for s in paused if s[3] == "raw"}
+        for cell, trace in decisions.traces.items():
+            decision, _, new, changed = decisions[cell]
+            if decision == "uncertain":
+                continue
+            src = supports(cell, trace.sources)
+            if src is None:
+                audit["unsupported"] += 1
+                continue
+            proofs[(*cell, "raw")] = (int(decision == "error"), trace.rule, None, src)
+            if decision == "error":
+                invalid.add(cell)
+            if changed:
+                fix_src = supports(cell, trace.repair_sources) if trace.repair_sources else None
+                if fix_src:
+                    proofs[(*cell, "repaired")] = (0, trace.rule, new, fix_src)
+                else:
+                    audit["unverified_repairs"] += 1
+
+        # Historical claims can depend on sources reviewed in a later turn.
+        # Withdraw transitively, including repairs of a withdrawn raw judgment.
+        users = defaultdict(list)
+        for slot, item in active.items():
+            for source in item.sources:
+                users[source].append(slot)
+        queue = list(invalid)
+        while queue:
+            for slot in users.pop(queue.pop(), ()):
+                pause(slot, "source_withdrawn")
+                if slot[3] == "raw" and slot[:3] not in invalid:
+                    invalid.add(slot[:3])
+                    queue.append(slot[:3])
+
+        for slot, (label, rule, replacement, sources) in proofs.items():
+            fresh = any((slot, ref) not in seen for ref in sources)
+            for ref in sources:
+                seen.setdefault((slot, ref), turn)
+            if slot in active:
+                audit["duplicates"] += 1
+                continue
+            if any((*ref, "raw") in paused for ref in sources):
+                audit["disputed_source"] += 1
+                continue
+            if slot[3] == "repaired" and (*slot[:3], "raw") not in active:
+                continue
+            if slot in paused:
+                if paused[slot] == turn or not fresh:
+                    audit["awaiting_new_support"] += 1
+                    continue
+                del paused[slot]
+                audit["restored"] += 1
+            uid = _digest((self.raw_digest, slot, label, rule, replacement, turn, sources))
+            active[slot] = _Label(uid, rule, label, replacement, None, turn, sources)
+            audit["added"] += 1
+        return active, paused, seen, audit, revoked
+
+    def _legacy_step(self, decisions, repaired, round_index):
         proofs, links, supports, invalidated = self._verify(repaired, decisions)
         active, paused, seen = self.active.copy(), self.suspended.copy(), self.seen_support.copy()
         audit = Counter(reviews=len(decisions), uncertain=sum(r[0] == "uncertain" for r in decisions.values()),
@@ -271,6 +412,30 @@ class EvidenceLedger:
                     if candidate in witnesses and seen[candidate] > paused[slot]:
                         admit(slot, witnesses[candidate])
                         break
+        return active, paused, seen, audit, revoked
+
+    def update(self, round_index: int, reviews: Path, repaired: Path, output: Path, *,
+               predictions: Path | None = None) -> dict:
+        if type(round_index) is not int or round_index <= self.round:
+            raise ValueError("evidence updates must follow Val round order")
+        repaired, output = Path(repaired).resolve(strict=True), Path(output).resolve()
+        if output.exists() or any(output.is_relative_to(p) for p in (self.raw, repaired)):
+            raise ValueError("evidence output must be fresh and outside the input views")
+        if tree_sha256(self.raw) != self.raw_digest:
+            raise ValueError("original Val view changed")
+        if Path(reviews).is_symlink() or not Path(reviews).is_file():
+            raise ValueError("invalid review file")
+        with Path(reviews).open("rb") as stream:
+            review_hash = hashlib.file_digest(stream, "sha256").hexdigest()
+        decisions = _load_reviews(Path(reviews))
+        if predictions is not None:
+            state = self._agent_step(decisions, repaired, Path(predictions), round_index)
+        elif decisions.version == 1:
+            state = self._legacy_step(decisions, repaired, round_index)
+        else:
+            raise ValueError("versioned evidence requires the original graph predictions")
+        active, paused, seen, audit, revoked = state
+        audit["active_cells"] = len({slot[:3] for slot in active})
         counts = {"raw_error": 0, "raw_clean": 0, "repaired_clean": 0}
         corrections = {}
         for slot, item in active.items():
@@ -300,12 +465,17 @@ class EvidenceLedger:
                 raise ValueError("original Val view changed during evidence verification")
             with (stage / "pseudo_cells.csv").open("rb") as stream:
                 pseudo_hash = hashlib.file_digest(stream, "sha256").hexdigest()
-            private = dict(round=round_index, raw_sha256=self.raw_digest, pseudo_sha256=pseudo_hash,
+            with Path(reviews).open("rb") as stream:
+                if hashlib.file_digest(stream, "sha256").hexdigest() != review_hash:
+                    raise ValueError("review changed during evidence collection")
+            private = dict(round=round_index, review_version=decisions.version,
+                           review_sha256=review_hash,
+                           raw_sha256=self.raw_digest, pseudo_sha256=pseudo_hash,
                            repaired_sha256=repaired_hash, digest=digest, audit=dict(audit),
                            counts=counts, revoked_ids=sorted(revoked), withdrawal_reasons=revoked,
                            labels=[{"id": active[s].id, "rule": active[s].rule, "view": s[3],
                                     "first_round": active[s].version, "witness_id": active[s].witness_id,
-                                    "coordinate_sha256": _digest(s[:3])} for s in labels])
+                                    "source_count": len(active[s].sources), "coordinate_sha256": _digest(s[:3])} for s in labels])
             record = self.root / f"round_{round_index:04d}.json"
             with record.open("x", encoding="utf-8") as stream:
                 try:

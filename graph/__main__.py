@@ -67,6 +67,11 @@ async def execute(args):
         require_path_isolated(args.test_gold, (args.test_raw,), error_message="test inputs overlap")
         require_path_isolated(args.clean_root, (args.test_raw,), error_message="cell truth overlaps test data")
     if args.stage in ("run", "validate"):
+        if getattr(args, "clean_root", None) is not None:
+            clean_val = (args.clean_root / "val").resolve()
+            if cfg.validation_clean_split is not None and cfg.validation_clean_split != clean_val:
+                raise ValueError("配置与 --clean-root 的验证集原表目录不一致")
+            cfg = replace(cfg, validation_clean_split=clean_val)
         prompt = args.prompt_file.read_text(encoding="utf-8")
         result = await GraphValidationRunner(cfg).run(prompt)
         print(json.dumps({"phase": "validation", **result}), flush=True)
@@ -147,6 +152,8 @@ def main():
         if name != "preflight":
             stage.add_argument("--prompt-file", type=Path, required=name != "test",
                                help="本次 Val 使用的提示词，K29 图评分必须提供")
+        if name == "validate":
+            stage.add_argument("--clean-root", type=Path, help="可选的宿主干净源表根目录，验证只使用 val 子目录")
         if name in ("preflight", "test", "run"):
             stage.add_argument("--replay-timeout", type=float, default=1800)
         if name in ("test", "run", "rescore"):

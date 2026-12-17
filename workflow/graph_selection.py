@@ -1,6 +1,7 @@
 """Keep inference, training provenance and freezing decisions independent."""
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from itertools import zip_longest
 from pathlib import Path
@@ -26,15 +27,19 @@ class Combination:
     predictions: Path
 
 
-def alarm_changes(before: Path, after: Path) -> dict[str, int]:
+def alarm_changes(before: Path, after: Path, *,
+                  on_change: Callable[[tuple[str, int, str], str], None] | None = None) -> dict[str, int]:
     """Compare flags, never floating point score noise or just alarm counts."""
-    added = removed = 0
+    counts = {"added": 0, "removed": 0}
     for a, b in zip_longest(_prediction_rows(before), _prediction_rows(after)):
         if a is None or b is None or a[0] != b[0] or a[2] != b[2]:
             raise ValueError("candidate predictions differ in coordinates or threshold")
-        added += b[3] > a[3]
-        removed += b[3] < a[3]
-    return {"added": added, "removed": removed}
+        if a[3] != b[3]:
+            change = "added" if b[3] else "removed"
+            counts[change] += 1
+            if on_change is not None:
+                on_change(a[0], change)
+    return counts
 
 
 def choose_next(old: Combination, new: Combination, changes: dict[str, int]) -> Combination:

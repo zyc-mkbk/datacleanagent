@@ -12,16 +12,31 @@
 
 ## 启动
 
-已验证环境为 Python 3.11、AgentScope 2.0.4.post1 和 macOS 自带的 `sandbox-exec`。本机可直接使用已有的 `py311agent2` 环境。
+使用 Python 3.11、AgentScope 2.0.12 和 macOS 自带的 `sandbox-exec`。首次安装时在项目根目录创建独立环境。运行图检测时使用 `requirements-graph.txt`，其中包含基础依赖。
 
 ```sh
-conda activate py311agent2
+uv venv --python 3.11 .venv
+uv pip install --python .venv/bin/python -r requirements-graph.txt
+```
+
+本机已有 `.venv` 时，打开终端直接执行下面的命令。
+
+```sh
 cd /Users/mac/PycharmProjects/datacleanagent
+source .venv/bin/activate
 ./dataclean benchmark list
 ./dataclean newdata --help
 ```
 
-重新安装第三方库时使用 `python -m pip install -r requirements.txt`。项目自有 Python 代码、提示词、评分配置、SQL 和技能均随目录交付。可以把整个目录移到另一处，然后通过其绝对路径运行 `dataclean`。基准数据位置由 `--datasets-root` 指定。
+仅使用基础清洗功能时，可将安装命令中的依赖清单替换为 `requirements.txt`。项目自有 Python 代码、提示词、评分配置、SQL 和技能均随目录交付。可以把整个目录移到另一处，然后通过其绝对路径运行 `dataclean`。基准数据位置由 `--datasets-root` 指定。
+
+## 长任务的上下文压缩
+
+开发阶段使用 AgentScope 2.0.12 原生上下文压缩。MiniMax M3 的上下文按 512,000 tokens 配置，估算达到 409,600 tokens 时自动压缩。框架保留最近约 10% 的上下文窗口，并用默认五项摘要记录较早的工作。单次工具结果仍限制为 4,000 tokens。
+
+默认摘要生成失败时，框架可截断较早的对话，沿用已有摘要并保留近期消息。旧对话可能不再出现在后续请求中。工作区的 `workspace/sessions/` 保存移出的消息，按原始数据保护。该机制不能恢复已经退出的进程。
+
+每次运行的 `run_manifest.json` 和 `run_report.json` 记录实际压缩配置，`tool_audit.jsonl` 记录压缩事件。验证评分、最佳轮次选择和冻结规则独立执行。
 
 ## 三种任务
 

@@ -21,10 +21,8 @@ logger = logging.getLogger(__name__)
 class ManagedOpenAIChatModel(OpenAIChatModel):
     """OpenAI model with an HTTP client whose lifecycle is owned by this process.
 
-    AgentScope 2.0.4.post1 creates an ``openai.AsyncClient`` for every API
-    call but does not close it. Supplying and later closing one shared HTTPX
-    client prevents its transport cleanup from running after ``asyncio.run``
-    has already closed the event loop.
+    AgentScope 2.0.12 keeps its OpenAI client. All key slots share one
+    transport, which the worker closes before its event loop exits.
     """
 
     _managed_http_client: httpx.AsyncClient | None = PrivateAttr(default=None)
@@ -158,7 +156,6 @@ class RotatingOpenAIChatModel(ManagedOpenAIChatModel):
         if not api_keys:
             raise ValueError("RotatingOpenAIChatModel requires at least one API key")
         self._api_keys = tuple(api_keys)
-        self._base_url = base_url
         self._active_key_index = 0
         self.on_failover = None
         super().__init__(
@@ -167,36 +164,39 @@ class RotatingOpenAIChatModel(ManagedOpenAIChatModel):
             **kwargs,
         )
 
-    async def __call__(self, *args: Any, **kwargs: Any) -> Any:
+    async def _call_api(self, *args: Any, **kwargs: Any) -> Any:
         last_error: Exception | None = None
         last_summary: str = "unknown"
+        # Chat and structured summaries share this path. Set authentication
+        # per request so a retry cannot change another request's credential.
+        headers = {k: v for k, v in (kwargs.pop("extra_headers", None) or {}).items()
+                   if k.lower() != "authorization"}
+        start = self._active_key_index
         for offset in range(len(self._api_keys)):
-            key_index = (self._active_key_index + offset) % len(self._api_keys)
-            self.credential = OpenAICredential(
-                api_key=self._api_keys[key_index],
-                base_url=self._base_url,
-            )
+            key_index = (start + offset) % len(self._api_keys)
             try:
-                response = await super().__call__(*args, **kwargs)
+                response = await super()._call_api(
+                    *args,
+                    extra_headers={**headers, "Authorization": f"Bearer {self._api_keys[key_index]}"},
+                    **kwargs,
+                )
             except Exception as exc:
                 summary = _failure_summary(exc)
                 if not _should_fail_over(exc):
                     logger.warning(
                         "RotatingOpenAIChatModel: key_slot=%d non-recoverable error "
-                        "(no failover): %s message=%r",
+                        "(no failover): %s",
                         key_index + 1,
                         summary,
-                        exc,
                     )
                     raise
                 last_error = exc
                 last_summary = summary
                 logger.warning(
                     "RotatingOpenAIChatModel: key_slot=%d recoverable error, "
-                    "failover: %s message=%r",
+                    "failover: %s",
                     key_index + 1,
                     summary,
-                    exc,
                 )
                 if self.on_failover is not None and offset + 1 < len(self._api_keys):
                     next_slot = ((key_index + 1) % len(self._api_keys)) + 1
