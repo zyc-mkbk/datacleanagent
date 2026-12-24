@@ -1,6 +1,6 @@
 # K29 图检测与联合清洗
 
-本例用于 `K29_v2_rawerror_test1.6pct_4.2M_mimicrawerror`。Train、Val、Test 分别有 10、20、8,092 次住院，每个切分包含 28 张原表和 12 张目标表。实验选优以 12 张研究表的 Val 综合分为准，错误检测与修复效果独立报告。
+图实验支持 `k29-1p6` 和 `k29-4p7`。样例配置使用 1.6%。运行 4.7% 时，将 `benchmark_profile` 设为 `k29-4p7`，四个 Train 和 Val 输入路径均使用 `K29_v2_rawerror_test4.7pct_14.1M_mimicrawerror`，实验目录和图缓存目录分开设置。Train、Val、Test 分别有 10、20、8,092 次住院，每个切分包含 28 张原表和 12 张目标表。实验选优以 12 张研究表的 Val 综合分为准，错误检测与修复效果独立报告。
 
 [本地合成验收记录](LOCAL_VALIDATION.md) 包含测试环境、复查命令、训练步数和已验证范围。
 
@@ -27,11 +27,13 @@
 
 每轮选定代码和图权重后，宿主只对该组合生成一次反馈。整体及每张目标表的 `score_components` 给出表结构、键结构、按行对齐的单元格、整行完全匹配四项 F1，权重依次为 10%、20%、40%、30%。原有选优和早停仍用综合分。
 
-`error_detection` 和 `error_repair` 各给出整批 Val 的 precision、recall 和 F1。前者按图报警与脚本复核的联合判断计算，后者按实际改值计算。两者沿用原始单元格评分口径。无图脚本单独重放的检测口径有差异。新增反馈保留三位小数，未定义的指标为 `null`。
+新 K29 实验统一使用 `final`。Val 每轮只反馈选中组合的 `error_detection` 和 `error_repair` 的精确率、召回率、F1，保留三位小数。Test 使用同一个评分函数，报告保留完整精度。综合分、候选选优、图训练与早停逻辑保持不变。
 
-`validation_clean_split` 指向宿主独占的干净 Val 切分目录，含 `raw/` 和 `keys.csv`。也可在 `graph validate` 使用 `--clean-root` 指向其父目录。`graph run` 复用同一参数。两处同时设置时须一致。在服务器上请使用服务器对应路径。
-
-未配置干净切分时 `error_metrics_status` 为 `NOT_CONFIGURED`，对齐或评分失败时为 `UNAVAILABLE`，两种情况均保留表分并将六项指标置为 `null`。仅宿主在每轮目录内保存 `feedback_cell_metrics.json`。Train 自检、候选比较与诊断不增加反馈机会，注入记录和正确值不传入 Agent 或图训练集。Test 评分只用于最终报告。
+- `validation_clean_split` 指向宿主独占的干净 Val 目录，包含 `raw/` 和 `keys.csv`。也可在 `graph validate` 和 `graph run` 使用 `--clean-root` 指向其父目录。两处同时设置时须一致。启动前检查档位清单、切分、行对齐和原生错误记录。
+- 以标准 `reference` 的表头和来源映射确定交付列。K29 的 11 张原表共 77 列。衍生的 cohort 不重复计分。Agent 漏交字段不会减少分母。逐格评估覆盖所有可对齐的原始行，物理新增行只参与结构核查。对齐时按稳定字段分组，核查相邻复制及插入的来源。如果多个对齐方案会改变评分，拒绝给分。
+- 对比注入前和注入后原表。在原始坐标上用 `mimic_native_error_log.csv` 的 `repaired_value` 覆盖原生错误目标，每格只计一次。两份旧注入日志保留，final 无需读取它们。
+- 只统计脚本明确判为 error 的报警。正确值误报计检测 FP。改到正确目标计修复 TP，改错计 FP，原来有误且未恢复同时计 FN。仅 `icu/chartevents.valuenum` 和 `icu/inputevents.amount` 采用有限十进制数等值比较，其他字段按字符串比较。只改变数值格式不计实际修复。
+- 每轮私有明细保存在 `feedback_cell_metrics.json`，公开反馈的 `error_metrics_scope` 为 `final`。未定义比率为 `null`。证据或对齐不合法时指标标记为 `UNAVAILABLE`，不改用旧口径。Train 自检、候选比较和诊断不增加反馈机会。
 
 ### 跨轮清洗反馈与工作笔记
 
@@ -130,7 +132,12 @@ python dataclean graph rescore --config "$config" --prompt-file "$prompt" \
   --scoring-timeout 86400
 ```
 
-报告包括研究表综合分、纯图检测、联合检测、实际修复、历史结果包评估。历史七种口径为 `goldv29`、`goldstr`、`v29`、`str`、`oldsw`、`old`、`goldold`。若存在同级 `modification_log_reference_columns.csv`，宿主核对后用它计算七种口径，缺失时使用完整日志并记录来源。逐格评估仍用完整日志和干净原表。原生错误严格字符串修复率单列。对照实验须使用一致的口径和日志。
+新实验在 Val 的 `run_manifest.json` 中记录 `error_metrics_scope=final`，Test 和补算沿用该标记。旧版图实验没有这个标记，按原记录保留历史口径。要对已保存的宿主证据另算 final，可用以下命令生成单独的聚合 JSON，不调用模型或重跑 Test。证据支持每轮的 `combined_predictions.csv`、图版的 `graph_detection.zip`，以及独立脚本版结果表旁的 `script_reviews.zip`。输入必须来自已核对的同一实验和切分。
+
+```bash
+python -m scoring.final --dirty-split "$dirty/test" --clean-split "$clean/test" \
+  --evidence "$package/script_reviews.zip" --output "$audit/test_final.json"
+```
 
 | 实验目录内的文件 | 用途 |
 | --- | --- |
@@ -142,7 +149,7 @@ python dataclean graph rescore --config "$config" --prompt-file "$prompt" \
 | `preflight/host/preflight_attestation.json` | 本次冻结包的预检证明 |
 | `test/host/test_result_package/` | 12 张研究表和 `graph_detection.zip` |
 | `test/host/joint_report.json`、`joint_report.md` | 综合分和各项错误级聚合指标 |
-| `test/host/error_metrics/` | 七份历史报告、原生指标、来源及完成记录 |
+| `test/host/error_metrics/` | 新实验的 `final.json`、来源及完成记录 |
 
 若第一次评分中断，原始 `run_report.json` 保留当时状态，补算完成后查看 `joint_report.json`。宿主私有索引 `test/host/.graph_indexes/`、日志、逐格证据和结果表可能含临床数据，仅对外分享聚合指标。
 

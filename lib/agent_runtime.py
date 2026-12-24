@@ -27,14 +27,15 @@ class ManagedOpenAIChatModel(OpenAIChatModel):
 
     _managed_http_client: httpx.AsyncClient | None = PrivateAttr(default=None)
 
-    def __init__(self, **kwargs: Any) -> None:
+    def __init__(self, *, direct_http: bool = False, **kwargs: Any) -> None:
         client_kwargs = dict(kwargs.pop("client_kwargs", {}) or {})
         if "http_client" in client_kwargs:
             raise ValueError("ManagedOpenAIChatModel owns client_kwargs.http_client")
         http_client = httpx.AsyncClient(
             timeout=httpx.Timeout(timeout=600.0, connect=5.0),
             limits=httpx.Limits(max_connections=1000, max_keepalive_connections=100),
-            follow_redirects=True,
+            follow_redirects=not direct_http,
+            trust_env=not direct_http,
         )
         client_kwargs["http_client"] = http_client
         super().__init__(client_kwargs=client_kwargs, **kwargs)
@@ -44,6 +45,10 @@ class ManagedOpenAIChatModel(OpenAIChatModel):
         if self._managed_http_client is not None:
             await self._managed_http_client.aclose()
             self._managed_http_client = None
+
+
+class ModelRequestLimitReached(RuntimeError):
+    """Local request budget exhausted before transport. Never retry with another key."""
 
 
 class AllApiKeysRateLimitedError(RuntimeError):
@@ -113,7 +118,7 @@ def _should_fail_over(exc: Exception) -> bool:
     """Return True if rotating to the next credential could plausibly recover.
 
     Decision is based on the exception's ``status_code`` (when available) and
-    its class name, in that order. Unknown 4xx responses default to ``False``
+    its class name, in that order. Redirects and unknown 4xx responses default to ``False``
     so a misconfigured credential can't silently burn quota on each retry.
     """
     status = getattr(exc, "status_code", None)
@@ -122,7 +127,7 @@ def _should_fail_over(exc: Exception) -> bool:
             return False
         if status in _FAILOVER_STATUS_CODES:
             return True
-        if 400 <= status < 500:
+        if 300 <= status < 500:
             return False
         if status >= 500:
             return True
@@ -180,7 +185,12 @@ class RotatingOpenAIChatModel(ManagedOpenAIChatModel):
                     extra_headers={**headers, "Authorization": f"Bearer {self._api_keys[key_index]}"},
                     **kwargs,
                 )
+            except ModelRequestLimitReached:
+                raise
             except Exception as exc:
+                # The OpenAI client can wrap an HTTP hook rejection in APIConnectionError.
+                if isinstance(exc.__cause__, ModelRequestLimitReached):
+                    raise exc.__cause__ from None
                 summary = _failure_summary(exc)
                 if not _should_fail_over(exc):
                     logger.warning(

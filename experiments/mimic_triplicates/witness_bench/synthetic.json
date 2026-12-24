@@ -1,0 +1,26 @@
+[
+  {
+    "rows": 1000,
+    "scan_seconds": 0.036061,
+    "indexed_seconds": 0.00049,
+    "same": true
+  },
+  {
+    "rows": 2000,
+    "scan_seconds": 0.142107,
+    "indexed_seconds": 0.000946,
+    "same": true
+  },
+  {
+    "rows": 4000,
+    "scan_seconds": 0.563644,
+    "indexed_seconds": 0.001851,
+    "same": true
+  },
+  {
+    "rows": 8000,
+    "scan_seconds": 2.237972,
+    "indexed_seconds": 0.00389,
+    "same": true
+  }
+]

@@ -1,0 +1,1 @@
+"""Independent ICD knowledge resource."""

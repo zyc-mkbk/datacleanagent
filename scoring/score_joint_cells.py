@@ -51,9 +51,9 @@ def _reader(handle, required):
         yield row
 
 
-def _read_keys(split):
+def _read_keys(split, field="hadm_id"):
     with (split / "keys.csv").open(encoding="utf-8-sig", newline="") as f:
-        keys = [r["hadm_id"] for r in _reader(f, {"hadm_id"})]
+        keys = [r[field] for r in _reader(f, {field})]
     need(keys and all(keys) and len(keys) == len(set(keys)), "Missing or duplicate split keys")
     return set(keys)
 

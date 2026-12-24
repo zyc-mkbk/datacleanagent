@@ -91,7 +91,10 @@ class TargetCache:
                               config.source_supervision_dir, config.source_graph_dir, config.source_embedding_dir],
                               error_message="shared graph cache overlaps experiment inputs or outputs")
         self.feature_code = _code_digest(("builder", "schema", "features", "embedding", "cell_runtime"))
-        self.detector_code = _code_digest(("cell_models", "cell_sampling", "cell_training_data", "cell_runtime"))
+        modules = ("cell_models", "cell_sampling", "cell_training_data", "cell_runtime")
+        if getattr(config, "inference_workers", 0):
+            modules += ("parallel_detection",)
+        self.detector_code = _code_digest(modules)
 
     def features(self, raw, model, split, *, encoder_hash=None, imported=None):
         c = self.config

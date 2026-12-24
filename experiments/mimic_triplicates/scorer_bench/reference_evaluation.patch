@@ -1,0 +1,127 @@
+--- a/workflow/reference_evaluation.py
++++ b/workflow/reference_evaluation.py
+@@ -8,7 +8,9 @@
+ import shutil
+ import sqlite3
+ import tempfile
+-from collections import defaultdict
++from collections import Counter, defaultdict
++from contextlib import closing
++from functools import lru_cache
+ from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+ from pathlib import Path
+ from typing import Any, Iterator, Sequence
+@@ -287,6 +289,15 @@
+         comparison = _zero_row_comparison(reference_columns)
+         comparison["reference_rows"] = _count_rows(reference_file)
+         comparison["result_rows"] = _count_rows(result_file)
++    elif (
++        len(reference_columns) == len(set(reference_columns))
++        and len(key_columns) == len(reference_columns)
++        and set(key_columns) == set(reference_columns)
++    ):
++        comparison = _compare_full_row_keys(
++            reference_file, result_file, reference_columns, result_columns,
++            disk=_use_disk_assisted(reference_file, result_file),
++        )
+     elif _use_disk_assisted(reference_file, result_file):
+         comparison = _compare_rows_disk_assisted(
+             reference_file,
+@@ -376,6 +387,60 @@
+             "exact_row_f1": exact_f1,
+             "file_score": file_score,
+         },
++    }
++
++
++def _compare_full_row_keys(
++    reference_file: Path,
++    result_file: Path,
++    reference_columns: list[str],
++    result_columns: list[str],
++    *,
++    disk: bool,
++) -> dict[str, Any]:
++    """For a full-row key the only admissible matches are identical rows.
++
++    Preserve multiplicities: each normalized tuple contributes min(ref, result).
++    No subset key, missing key or duplicate header can take this shortcut.
++    """
++    left = _normalized_rows(reference_file, reference_columns, reference_columns)
++    right = _normalized_rows(result_file, reference_columns, result_columns)
++    if disk:
++        with tempfile.TemporaryDirectory(prefix="reference-evaluation-") as tmp:
++            with closing(sqlite3.connect(Path(tmp) / "rows.sqlite3")) as db:
++                db.execute("PRAGMA journal_mode=OFF")
++                db.execute("PRAGMA synchronous=OFF")
++                db.execute("PRAGMA temp_store=FILE")
++                db.execute("CREATE TABLE rows (row TEXT COLLATE BINARY NOT NULL, side INTEGER NOT NULL)")
++                counts = []
++                for side, rows in enumerate((left, right)):
++                    db.executemany(
++                        "INSERT INTO rows VALUES (?, ?)",
++                        ((json.dumps(row, ensure_ascii=True), side) for row in rows),
++                    )
++                    counts.append(db.total_changes - sum(counts))
++                db.commit()
++                matched = db.execute(
++                    "SELECT COALESCE(SUM(n), 0) FROM "
++                    "(SELECT MIN(SUM(side), COUNT(*) - SUM(side)) AS n FROM rows GROUP BY row)"
++                ).fetchone()[0]
++        reference_count, result_count = counts
++    else:
++        remaining = Counter(left)
++        reference_count = sum(remaining.values())
++        matched = result_count = 0
++        for row in right:
++            result_count += 1
++            if remaining.get(row, 0):
++                remaining[row] -= 1
++                matched += 1
++    return {
++        "comparison_mode": "disk_assisted_row_aligned" if disk else "row_aligned",
++        "reference_rows": reference_count,
++        "result_rows": result_count,
++        "matched_key_rows": matched,
++        "exact_row_matches": matched,
++        "column_matches": [matched] * len(reference_columns),
+     }
+ 
+ 
+@@ -525,6 +590,9 @@
+     column_matches = [0] * column_count
+     if not matches:
+         return 0, 0, column_matches
++    if len(reference_rows) == len(result_rows) == 1:
++        hits = [int(a == b) for a, b in zip(reference_rows[0], result_rows[0])]
++        return 1, int(all(hits)), hits
+     left = sorted(reference_rows)
+     right = sorted(result_rows)
+     weights = [
+@@ -613,11 +681,21 @@
+     source_columns: list[str],
+ ) -> Iterator[tuple[str, ...]]:
+     source_set = set(source_columns)
+-    for row in _iter_table_dicts(path):
+-        yield tuple(
+-            _normalize_value(row.get(column, "")) if column in source_set else "__missing_column__"
+-            for column in reference_columns
+-        )
++    # Scope the bounded cache to this one file. Never retain long notes.
++    normalize_short = lru_cache(maxsize=16_384)(_normalize_value)
++    try:
++        for row in _iter_table_dicts(path):
++            values = []
++            for column in reference_columns:
++                if column not in source_set:
++                    values.append("__missing_column__")
++                    continue
++                value = row.get(column, "")
++                values.append(normalize_short(value) if type(value) is str and len(value) <= 80
++                              else _normalize_value(value))
++            yield tuple(values)
++    finally:
++        normalize_short.cache_clear()
+ 
+ 
+ def _project_key(

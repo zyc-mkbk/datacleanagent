@@ -1,6 +1,8 @@
 """Val adaptation with source supervised replay and Agent-reviewed raw/repaired cells."""
 from __future__ import annotations
 
+from contextlib import nullcontext
+import time
 import csv
 import json
 import math
@@ -86,11 +88,14 @@ def run_adaptation(
     target_cache: Any = None,
     embedding_backend: EmbeddingBackend | None = None, device: str = "cpu", epochs: int = 2,
     learning_rate: float = 3e-5, batch_size: int = 64, pseudo_weight: float = 0.25, seed: int = 666, embedding_model_dir: str | Path | None = None,
+    _training_cpus: tuple[int, ...] = (), _feature_seconds: float = 0.0,
 ) -> dict[str, Any]:
     if epochs < 1 or batch_size < 1 or seed < 0 or not math.isfinite(learning_rate) or learning_rate <= 0 or not math.isfinite(pseudo_weight) or pseudo_weight <= 0:
         raise CellRuntimeError("invalid adaptation optimizer configuration")
     root = Path(parent_bundle).expanduser().resolve()
-    bundle, model = load_model_bundle(root, device=device)
+    if _training_cpus and (device != "cuda" or not expected_views or target_cache is None):
+        raise CellRuntimeError("parallel training requires verified cached inputs")
+    bundle, model = load_model_bundle(root, device="cpu" if _training_cpus else device)
     if expected_views is not None:
         _verify_views(expected_views, original_raw_dir, target_raw_dir, pseudo_cells)
     cells = _read_pseudo_cells(Path(pseudo_cells))
@@ -150,45 +155,73 @@ def run_adaptation(
         # coordinate strings before building a second (raw/repaired) view.
         target.coordinates.clear()
         targets[view] = target
-    before = {name: value.detach().clone() for name, value in model.state_dict().items()}
-    # Embedding backends may initialize their own modules; keep their RNG use
-    # outside the deterministic detector optimization sequence.
-    torch.manual_seed(seed)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate, weight_decay=1e-4)
-    positive_weight = float((source_labels == 0).sum()) / float((source_labels == 1).sum())
-    criterion = nn.BCEWithLogitsLoss(pos_weight=torch.tensor(positive_weight, device=next(model.parameters()).device))
-    losses = []
-    steps = 0
-    for epoch in range(epochs):
-        model.train()
+    if _training_cpus:
+        from .ordered_training import OrderedTraining
+        context = OrderedTraining([source_view, *targets.values()], _training_cpus, batch_size)
+    else:
+        context = nullcontext()
+
+    def epoch_plan(epoch):
         permutation = rng.permutation(len(cells))
-        epoch_losses = []
         for start in range(0, len(permutation), batch_size):
             target_batch = permutation[start:start + batch_size]
             source_batch = rng.choice(source_indices, size=min(batch_size, len(source_indices)), replace=False)
-            optimizer.zero_grad(set_to_none=True)
-            source_logits = source_view.logits(model, source_batch, epoch=epoch)
-            labels = torch.as_tensor(source.records.label[source_batch], dtype=torch.float32, device=source_logits.device)
-            source_loss = criterion(source_logits, labels)
-            batch_logits, batch_labels = [], []
-            for view, target in targets.items():
-                positions = target_batch[view_names[target_batch] == view]
-                if len(positions):
-                    logits = target.logits(model, target_indices[positions], epoch=epoch)
-                    batch_logits.append(logits)
-                    batch_labels.append(torch.as_tensor(target_labels[positions], device=logits.device))
-            # A raw or repaired example has the same weight, even when their counts differ.
-            target_loss = nn.functional.binary_cross_entropy_with_logits(torch.cat(batch_logits), torch.cat(batch_labels))
-            loss = source_loss + pseudo_weight * target_loss
-            if not torch.isfinite(loss):
-                raise CellRuntimeError("adaptation produced a non-finite loss; parent bundle retained")
-            loss.backward()
-            if any(parameter.grad is not None and not torch.isfinite(parameter.grad).all() for parameter in model.parameters()):
-                raise CellRuntimeError("adaptation produced non-finite gradients; parent bundle retained")
-            optimizer.step()
-            epoch_losses.append(float(loss.detach().cpu()))
-            steps += 1
-        losses.append(float(np.mean(epoch_losses)))
+            positions = tuple(target_batch[view_names[target_batch] == view] for view in targets)
+            yield epoch, (source_batch, *(target_indices[p] for p in positions)), positions
+
+    timing = {}
+    with context as pool:
+        if pool is not None:
+            model = model.to(device)
+        before = {name: value.detach().clone() for name, value in model.state_dict().items()}
+        # Embedding backends may initialize their own modules; keep their RNG use
+        # outside the deterministic detector optimization sequence.
+        torch.manual_seed(seed)
+        optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate, weight_decay=1e-4)
+        positive_weight = float((source_labels == 0).sum()) / float((source_labels == 1).sum())
+        criterion = nn.BCEWithLogitsLoss(pos_weight=torch.tensor(positive_weight, device=next(model.parameters()).device))
+        losses = []
+        steps = 0
+        started = time.monotonic()
+        for epoch in range(epochs):
+            model.train()
+            epoch_losses = []
+            stream = epoch_plan(epoch)
+            batches = pool.batches(stream) if pool is not None else ((item, None) for item in stream)
+            for (_, indices, subsets), parts in batches:
+                source_batch = indices[0]
+                optimizer.zero_grad(set_to_none=True)
+                source_logits = (source_view.logits(model, source_batch, epoch=epoch) if pool is None
+                                 else pool.logits(model, parts, 0))
+                labels = torch.as_tensor(source.records.label[source_batch], dtype=torch.float32, device=source_logits.device)
+                source_loss = criterion(source_logits, labels)
+                batch_logits, batch_labels = [], []
+                for index, target in enumerate(targets.values(), 1):
+                    positions = subsets[index-1]
+                    if len(positions):
+                        logits = (target.logits(model, indices[index], epoch=epoch) if pool is None
+                                  else pool.logits(model, parts, index))
+                        batch_logits.append(logits)
+                        batch_labels.append(torch.as_tensor(target_labels[positions], device=logits.device))
+                # A raw or repaired example has the same weight, even when their counts differ.
+                target_loss = nn.functional.binary_cross_entropy_with_logits(torch.cat(batch_logits), torch.cat(batch_labels))
+                loss = source_loss + pseudo_weight * target_loss
+                if not torch.isfinite(loss):
+                    raise CellRuntimeError("adaptation produced a non-finite loss; parent bundle retained")
+                loss.backward()
+                if any(parameter.grad is not None and not torch.isfinite(parameter.grad).all() for parameter in model.parameters()):
+                    raise CellRuntimeError("adaptation produced non-finite gradients; parent bundle retained")
+                optimizer.step()
+                epoch_losses.append(float(loss.detach().cpu()))
+                steps += 1
+            losses.append(float(np.mean(epoch_losses)))
+        if steps != epochs * math.ceil(len(cells) / batch_size):
+            raise CellRuntimeError("incomplete optimizer pass")
+        if pool is not None:
+            timing = dict(sampling_workers=pool.workers, ordered_steps=True, prefetch_slots=2*pool.workers,
+                          feature_seconds=_feature_seconds, optimizer_seconds=round(time.monotonic()-started, 3),
+                          shared_bytes=pool.shared_bytes, cuda_peak_allocated=torch.cuda.max_memory_allocated(),
+                          cuda_peak_reserved=torch.cuda.max_memory_reserved())
     if any(not torch.isfinite(value).all() for value in model.state_dict().values()):
         raise CellRuntimeError("adaptation produced non-finite weights; parent bundle retained")
     if all(torch.equal(value, before[name]) for name, value in model.state_dict().items()):
@@ -203,5 +236,6 @@ def run_adaptation(
               "optimizer_steps": steps, "learning_rate": learning_rate, "pseudo_weight": pseudo_weight,
               "parent_model_sha256": bundle["files"]["weights.pt"], "threshold": bundle["threshold"],
               "private_validation_labels_used": False, "source_replay_identity": source.identity.to_dict()}
+    report.update(timing)
     _write_json(output / "adaptation_report.json", report)
     return report

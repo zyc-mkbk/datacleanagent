@@ -16,7 +16,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
-from scoring.graph_val_feedback import public_graph_feedback, score_validation_cells, validation_paths
+from graph.profiles import graph_profile
+from scoring.graph_val_feedback import public_graph_feedback, score_validation_cells, validate_final_inputs, validation_paths
 from workflow.graph_diagnostics import compare_outputs, diagnose
 from workflow.graph_evidence import EvidenceLedger
 from workflow.graph_progress import PipelineSnapshot, RoundProgress, notes_metadata, round_summary
@@ -64,12 +65,25 @@ class GraphValConfig:
     benchmark_profile: str = ""
     graph_cache_dir: Path | None = None
     validation_clean_split: Path | None = None
+    optimize_standalone: bool = True
+    inference_workers: int = 0
+    adaptation_workers: int = 0
 
 
 class RGCNBackend:
     """The trainer receives only explicit source training assets and pseudo labels."""
     def __init__(self, config: GraphValConfig, *, embedding_backend: Any = None):
         from workflow.graph_val_cache import ValidationDetectionCache
+        cohort = graph_profile(config.benchmark_profile)
+        self.workers = config.inference_workers
+        if type(self.workers) is not int or (self.workers and (
+                self.workers != 14 or config.batch_size != 64 or config.device != "cuda"
+                or not cohort or not cohort.parallel or config.graph_cache_dir is None)):
+            raise ValueError("Parallel inference requires the approved N18 or I48 CUDA configuration")
+        self.adaptation_workers = config.adaptation_workers
+        if type(self.adaptation_workers) is not int or (self.adaptation_workers and (
+                self.adaptation_workers != 4 or self.workers != 14 or not config.adaptation_enabled)):
+            raise ValueError("Parallel adaptation requires the N18 or I48 GPU profile and 4 workers")
         self.target_cache = None
         if config.graph_cache_dir is not None:
             from workflow.graph_target_cache import TargetCache
@@ -83,13 +97,19 @@ class RGCNBackend:
         self.training = dict(epochs=config.epochs, learning_rate=config.learning_rate, pseudo_weight=config.pseudo_weight)
 
     def detect(self, raw_root: Path, model_bundle: Path, output_dir: Path) -> dict[str, Any]:
-        from graph.cell_runtime import run_detection
+        if self.workers:
+            from graph.parallel_detection import run_detection
+        else:
+            from graph.cell_runtime import run_detection
         return self.cache.detect(run_detection, raw_dir=raw_root, model_bundle=model_bundle,
                                  output_dir=output_dir, **self.inference)
 
     def adapt(self, parent_bundle: Path, original_root: Path, repaired_root: Path, pseudo_cells: Path,
               output_dir: Path, *, expected_views: dict) -> dict[str, Any]:
-        from graph.cell_adaptation import run_adaptation
+        if self.adaptation_workers:
+            from graph.parallel_adaptation import run_adaptation
+        else:
+            from graph.cell_adaptation import run_adaptation
         return run_adaptation(parent_bundle=parent_bundle, source_graph_dir=self.source[0],
             source_supervision_dir=self.source[1], source_embedding_dir=self.source[2],
             original_raw_dir=original_root, target_raw_dir=repaired_root, pseudo_cells=pseudo_cells, output_dir=output_dir,
@@ -217,14 +237,19 @@ class GraphValidationRunner:
         if c.validation_clean_split is not None:
             dirty, clean = validation_paths(c.validation_raw, c.validation_clean_split)
             for private in (clean, clean / "raw", clean / "keys.csv", dirty.parent / "keys.csv",
-                            dirty.parent / "modification_log.csv", dirty.parent / "mimic_native_error_log.csv"):
+                            dirty.parent / "mimic_native_error_log.csv"):
                 require_path_isolated(private, public, error_message="private Val scoring data overlaps Agent inputs")
         self.val_keys = load_evaluation_manifest(c.evaluation_manifest, c.validation_gold)
         self.train_keys = load_evaluation_manifest(c.evaluation_manifest, c.train_reference)
-        if type(c.adaptation_enabled) is not bool or c.benchmark_profile not in {"", "k29-1p6"}:
-            raise ValueError("invalid adaptation flag or benchmark profile")
-        if c.benchmark_profile and (len(self.val_keys) != 12 or self.train_keys != self.val_keys):
-            raise ValueError("K29 requires the same twelve target tables on Train and Val")
+        if type(c.optimize_standalone) is not bool:
+            raise ValueError("optimize_standalone must be a boolean")
+        cohort = graph_profile(c.benchmark_profile)
+        if type(c.adaptation_enabled) is not bool:
+            raise ValueError("invalid adaptation flag")
+        if cohort and (len(self.val_keys) != cohort.targets or self.train_keys != self.val_keys):
+            raise ValueError(f"{c.benchmark_profile} requires the same {cohort.targets} target tables on Train and Val")
+        if c.benchmark_profile:
+            validate_final_inputs(c)
         if c.train_raw.resolve() == c.validation_raw.resolve():
             raise ValueError("Train and Val must have distinct raw roots")
         self.initial = Detector(c.model_bundle.resolve(), initial_hash)
@@ -237,6 +262,7 @@ class GraphValidationRunner:
         _write(self.host / "run_manifest.json", {"schema_version": 2, "mode": "graph_adaptive_val",
             "train_raw_sha256": self._inputs[c.train_raw], "validation_raw_sha256": self._inputs[c.validation_raw],
             "evaluation_manifest_sha256": hashlib.sha256(c.evaluation_manifest.read_bytes()).hexdigest(),
+            "error_metrics_scope": "final" if c.benchmark_profile else "validation_original_cells_combined",
             "target_supervision": "agent_evidence_v2", "initial_model_sha256": initial_hash,
             "train_reference": str(c.train_reference.resolve()),
             "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
@@ -336,9 +362,15 @@ class GraphValidationRunner:
             "Never label untouched cells clean by default. A header-only CSV is valid when no cells were reviewed. "
             "The host executes both stages from scratch on Train and Val, provides aggregate feedback, and checks trace integrity for training. Only official Val evidence contributes labels. "
             "Val score_components give schema, key, aligned-cell and exact-row F1 overall and per table "
-            "(weights 10%, 20%, 40%, 30%). error_detection covers graph alarms with script reviews, "
-            "error_repair covers actual changes. Both are whole-Val precision, recall and F1 on original cells. "
-            "Null means unavailable. Use these aggregates to check general rules on Train, never probe individual labels. "
+            "(weights 10%, 20%, 40%, 30%). "
+            + ("Final error_detection counts only explicit script error decisions. Unreviewed graph alarms do not count. "
+               "Final error_repair measures substantive edits that restore the target. Both give whole-Val "
+               "precision, recall and F1 for original cells in the standard deliverable fields. "
+               "Numerically equal chart valuenum and inputevents amount are equivalent. "
+               if self.config.benchmark_profile else
+               "error_detection covers graph alarms with script reviews, error_repair covers actual changes. "
+               "Both are whole-Val precision, recall and F1 on original cells. ")
+            + "Null means unavailable. Use these aggregates to check general rules on Train, never probe individual labels. "
             "Use detection coordinates, never access private labels. Outputs are fresh directories supplied dynamically. "
             "The following argv is an example; scripts and all required helper/config files must be declared in code_files.\n"
             + json.dumps(contract, ensure_ascii=False) + "\n" + round_summary(feedback)
@@ -465,6 +497,9 @@ class GraphValidationRunner:
         output = root / "adapted_model"
         result = await asyncio.to_thread(self.backend.adapt, initial.path, c.validation_raw,
             Path(evidence["repaired_root"]), Path(evidence["pseudo_cells"]), output, expected_views=evidence["views"])
+        if getattr(c, "adaptation_workers", 0) and (
+                result.get("sampling_workers") != c.adaptation_workers or result.get("ordered_steps") is not True):
+            raise ValueError("parallel trainer settings differ from manifest")
         model = Path(result["model_bundle"]).resolve()
         if (result["status"] != "SUCCESS" or model != output / "model_bundle"
                 or result["parent_model_sha256"] != initial.sha256 or _model_weight_hash(initial.path) != initial.sha256
@@ -588,7 +623,8 @@ class GraphValidationRunner:
             detector, review = chosen.pair.detector, chosen.review
             # Exactly one feedback score, after candidate selection. No self-check or diagnostic sees Val labels.
             cells = await asyncio.to_thread(score_validation_cells, c.validation_raw, c.validation_clean_split,
-                                            Path(review["combined_predictions"]))
+                                            Path(review["combined_predictions"]),
+                                            reference=c.validation_gold if c.benchmark_profile else None)
             _write(root / "feedback_cell_metrics.json", cells)
             feedback = public_graph_feedback(chosen.val, cells, round_index=index,
                                              best_score=selection.best.score, promoted=record["promoted"])
@@ -683,6 +719,8 @@ class GraphValidationRunner:
                 "evidence_digest": best.detector.digest, "revoked_versions": len(selection.revoked),
                 "rejected_replays": len(selection.disqualified), "standalone_check": check["status"],
                 "standalone_identical": check["identical"]}
+            if c.optimize_standalone:
+                report["script_optimization"] = {"status": "PENDING"}
             _write(self.host / "run_report.json", report)
             # Diagnostics use a private copy. Even a failed control must never
             # disqualify the official pair, change patience, or re-enter training.
@@ -707,7 +745,7 @@ class GraphValidationRunner:
             await self.worker.start()
             while not (reason := self.selection.stop(self.config)):
                 detector, feedback = await self._round(prompt, feedback, detector)
-            return await self._freeze(reason)
+            report = await self._freeze(reason)
         except BaseException as exc:
             _write(self.host / "run_report.json", {"status": "FAILED", "rounds": self.selection.rounds,
                 "error_type": type(exc).__name__, "last_model_bundle": str(detector.path),
@@ -718,6 +756,20 @@ class GraphValidationRunner:
                 await self.worker.close()
             if self.worker_log:
                 self.worker_log.close()
+        # A separate, tool-free turn after the Val worker has exited. Never
+        # change the selected graph pair, score, patience or training history.
+        if report["status"] == "SUCCESS_REPRODUCIBLE" and self.config.optimize_standalone:
+            from workflow.graph_optimization import optimize_standalone
+            try:
+                report["script_optimization"] = await optimize_standalone(
+                    host=self.host, winner=report, timeout=self.config.replay_timeout_seconds,
+                    inputs={"train": self.config.train_raw, "validation": self.config.validation_raw})
+            except asyncio.CancelledError:
+                report["script_optimization"] = {"status": "ORIGINAL", "reason": "interrupted"}
+                _write(self.host / "run_report.json", report)
+                raise
+            _write(self.host / "run_report.json", report)
+        return report
 
 
 def _model_weight_hash(model: Path) -> str:

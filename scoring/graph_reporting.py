@@ -1,4 +1,4 @@
-"""Bind the K29 graph reports to a single frozen replay. No Agent or graph inference."""
+"""Bind the MIMIC graph reports to a single frozen replay. No Agent or graph inference."""
 from __future__ import annotations
 
 import csv
@@ -11,6 +11,8 @@ from agent.harness import directory_sha256
 from agent.test_harness import _GraphBinding, _atomic_json, _sanitize_score_report
 from benchmarks.profiles import Inputs, digest
 from benchmarks.reporting import CALIBERS, build_mimic_indexes, mimic_reports, read_json
+from graph.profiles import GRAPH_PROFILES, graph_profile
+from scoring.final import score_final
 from scoring.score_joint_cells import _read_keys, score_split
 from workflow.graph_replay import tree_sha256
 
@@ -55,7 +57,7 @@ class GraphReports:
     """One private scoring context shared by graph test/run and score-only retries."""
 
     def __init__(self, cfg, args):
-        require(cfg.benchmark_profile == "k29-1p6", "图联合评分需要 k29-1p6 配置")
+        require(cfg.benchmark_profile in GRAPH_PROFILES, "图联合评分需要已登记的正式配置")
         require(args.prompt_file is not None, "请通过 --prompt-file 指定本次图实验的提示词")
         self.val = val = cfg.experiment_dir
         self.binding = None
@@ -85,11 +87,12 @@ class GraphReports:
                 and source["train_raw_sha256"] == tree_sha256(cfg.train_raw)
                 and source["validation_raw_sha256"] == tree_sha256(cfg.validation_raw),
                 "图实验 Train 或 Val 原表已经改变")
+        key = graph_profile(self.inputs.profile).split_key
         for split in ("train", "validation", "test"):
             dirty = dataset / split
             clean = self.clean.parent / ("val" if split == "validation" else split)
             require(_sha(dirty / "keys.csv") == spec["keys_sha256"][split]
-                    and _read_keys(clean) == _read_keys(dirty), f"{split} 的 keys 不匹配")
+                    and _read_keys(clean, key) == _read_keys(dirty, key), f"{split} 的 keys 不匹配")
             require((clean / "raw").is_dir() and (dirty / "raw").is_dir(), f"{split} 缺少原表")
         self.tables = read_json(cfg.evaluation_manifest)["files"]
         for name in self.tables:
@@ -108,11 +111,14 @@ class GraphReports:
                 "Val 最佳组合、冻结快照与预检不匹配")
         self.identity = graph.identity
         split = self.inputs.split
-        complete = split / "modification_log.csv"
-        log_hash = _sha(complete)
-        self.log, historical_hash = _historical_log(split, complete, log_hash)
+        # The immutable Val manifest fixes the scoring contract for Test and
+        # score-only retries. Only pre-final archives have no scope marker.
+        scope = source.get("error_metrics_scope")
+        require(scope == "final" or (scope is None and self.inputs.profile == "k29-1p6"),
+                "无法识别 Val 错误评分口径")
+        self.final = scope == "final"
         self.source = {
-            "schema_version": 1, "profile": self.inputs.profile, "prompt_sha256": prompt_hash,
+            "schema_version": 2 if self.final else 1, "profile": self.inputs.profile, "prompt_sha256": prompt_hash,
             "validation_manifest_sha256": graph.identity["validation_manifest_sha256"],
             "validation_report_sha256": graph.identity["validation_report_sha256"],
             "frozen_manifest_sha256": graph.identity["frozen_manifest_sha256"],
@@ -120,10 +126,16 @@ class GraphReports:
             "code_sha256": report["code_sha256"], "preflight_attestation_sha256": _sha(attestation),
             "evaluation_manifest_sha256": spec["evaluation_manifest_sha256"],
             "dataset_manifest_sha256": spec["dataset_manifest_sha256"], "keys_sha256": spec["keys_sha256"],
-            "injection_log_sha256": log_hash, "native_log_sha256": _sha(split / "mimic_native_error_log.csv"),
-            "historical_log": self.log.name, "historical_log_sha256": historical_hash,
-            "calibers": CALIBERS,
+            "native_log_sha256": _sha(split / "mimic_native_error_log.csv"),
         }
+        if self.final:
+            self.source["error_metrics_scope"] = "final"
+        else:
+            complete = split / "modification_log.csv"
+            log_hash = _sha(complete)
+            self.log, historical_hash = _historical_log(split, complete, log_hash)
+            self.source.update(injection_log_sha256=log_hash, historical_log=self.log.name,
+                               historical_log_sha256=historical_hash, calibers=CALIBERS)
 
     def _binding(self):
         manifest = read_json(self.host / "run_manifest.json")
@@ -235,14 +247,25 @@ class GraphReports:
             publish(score_path)
             cell_path = self.host / "test_cell_metrics.json"
             if not current(cell_path):
-                cells = score_split(self.inputs.split, self.clean, evidence=self.package / "graph_detection.zip")
-                require(cells["status"] == "PASS" and all(cells[k] == binding[k] for k in
-                        ("raw_sha256", "model_sha256", "injection_log_sha256", "native_log_sha256")),
+                scorer = score_final if self.final else score_split
+                cells = scorer(self.inputs.split, self.clean, evidence=self.package / "graph_detection.zip")
+                required = ["raw_sha256", "model_sha256", "native_log_sha256"]
+                if not self.final:
+                    required.append("injection_log_sha256")
+                require(cells["status"] == "PASS" and all(cells[k] == binding[k] for k in required),
                         "逐格证据不属于本次冻结组合")
                 _atomic_json(cell_path, cells)
                 publish(cell_path)
             cells = read_json(cell_path)
-            missing = [k for k in (*CALIBERS, "native_string") if not current(reports / f"{k}.json")]
+            if self.final:
+                require(cells.get("caliber") == "final", "逐格评分口径不一致")
+                path = reports / "final.json"
+                if not current(path):
+                    _atomic_json(path, cells)
+                    publish(path)
+                missing = []
+            else:
+                missing = [k for k in (*CALIBERS, "native_string") if not current(reports / f"{k}.json")]
             if missing:
                 with tempfile.TemporaryDirectory(prefix=".scoring-", dir=self.host) as tmp:
                     cache = self.host / ".graph_indexes"
@@ -264,6 +287,14 @@ class GraphReports:
             return summary
 
     def _summary(self, value, cells, reports):
+        if self.final:
+            return {
+                "status": "PASS", "profile": self.inputs.profile, "test_execution_count": 1,
+                "frozen_snapshot_sha256": self.source["frozen_snapshot_sha256"],
+                "composite": {"validation": self.validation["best_score"],
+                              "validation_replay": self.validation["reproducible_score"], "test": value},
+                "error_metrics_scope": "final", "alignment": cells["alignment"], "final": cells["groups"]["all"],
+            }
         historical = {}
         for name in CALIBERS:
             data = read_json(reports / f"{name}.json")
@@ -289,10 +320,23 @@ def _markdown(summary):
 
     scores = summary["composite"]
     lines = [
-        "# K29 1.6% 联合清洗评估", "",
+        f"# {graph_profile(summary['profile']).label} {summary['profile'].split('-')[1].replace('p', '.')}% 联合清洗评估", "",
         f"冻结快照 SHA-256 `{summary['frozen_snapshot_sha256']}`。Test 重放 1 次。", "",
         "| Val 最佳综合分 | Val 冻结重放 | Test 综合分 |", "|---:|---:|---:|",
         "| " + " | ".join(show(scores[k]) for k in ("validation", "validation_replay", "test")) + " |", "",
+    ]
+    if summary.get("error_metrics_scope") == "final":
+        cells = summary["final"]
+        lines.extend(["## Test 错误评估 · final", "",
+                      f"标准交付列共计 {cells['scored_original_cells']:,} 个原始格，其中 {cells['effective_error_cells']:,} 个错误。",
+                      f"排除 {summary['alignment']['added_rows']:,} 条物理新增行。原生错误按修复目标覆盖，检测只计脚本明确报警。", "",
+                      "| 指标 | TP | FP | FN | P | R | F1 |", "|---|---:|---:|---:|---:|---:|---:|"])
+        for key, title in (("detection", "检测"), ("repair", "修复")):
+            row = cells[key]
+            lines.append(f"| {title} | {row['tp']} | {row['fp']} | {row['fn']} | "
+                         f"{show(row['precision'])} | {show(row['recall'])} | {show(row['f1'])} |")
+        return "\n".join(lines) + "\n"
+    lines += [
         "## Test 原表逐格评估", "",
         f"使用完整注入日志、干净原表和原生修复目标。另计物理插入行 {summary['alignment']['added_rows']} 条。", "",
         "| 范围 | 指标 | TP | FP | FN | P | R | F1 |", "|---|---|---:|---:|---:|---:|---:|---:|",

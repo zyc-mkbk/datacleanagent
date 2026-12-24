@@ -1,0 +1,15 @@
+--- a/lib/plan_budget.py
++++ b/lib/plan_budget.py
+@@ -84,8 +84,10 @@
+     def priority(r):
+         # Prefer balanced weekly reserves. Avoid switching on every one-point fluctuation.
+         return min(r['window']-WINDOW_RESERVE,(r['week']-WEEK_RESERVE)*6)+.45*r['week']+(6 if r['slot']==last+1 else 0)
+-    return [r['slot']-1 for r in sorted(rows,key=priority,reverse=True)
+-            if usable(r,now) and cooldown.get(r['slot']-1,0)<=now]
++    # fetch() returns only slot and error on a failed quota lookup.
++    # Filter before priority() reads the balances. Empty means hold and re-query.
++    eligible = [r for r in rows if usable(r,now) and cooldown.get(r['slot']-1,0)<=now]
++    return [r['slot']-1 for r in sorted(eligible,key=priority,reverse=True)]
+ 
+ def delay(rows,now,cooldown):
+     timers=[300.]

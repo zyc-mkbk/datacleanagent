@@ -1,0 +1,1 @@
+"""Independent MONDO knowledge resource."""

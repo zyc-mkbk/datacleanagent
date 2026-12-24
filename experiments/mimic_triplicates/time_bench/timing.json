@@ -1,0 +1,51 @@
+{
+  "finished_at": "2026-12-23T02:04:44+08:00",
+  "inputs": [
+    "train",
+    "validation"
+  ],
+  "key": "n18-4p7.r2",
+  "matched_files": true,
+  "matched_reviews": true,
+  "median_speedup": 3.5259,
+  "standalone_only": true,
+  "started_at": "2026-12-23T02:00:46+08:00",
+  "total_seconds": {
+    "candidate": [
+      17.427,
+      17.4553,
+      17.5188
+    ],
+    "original": [
+      61.5456,
+      60.8318,
+      61.7646
+    ]
+  },
+  "trial_seconds": {
+    "train": {
+      "candidate": [
+        6.1518,
+        6.1714,
+        6.4286
+      ],
+      "original": [
+        20.7762,
+        21.1216,
+        21.0526
+      ]
+    },
+    "validation": {
+      "candidate": [
+        11.2752,
+        11.2839,
+        11.0902
+      ],
+      "original": [
+        40.7694,
+        39.7102,
+        40.712
+      ]
+    }
+  }
+}

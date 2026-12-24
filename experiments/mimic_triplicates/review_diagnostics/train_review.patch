@@ -1,0 +1,62 @@
+--- a/workflow/graph_pseudo.py
++++ b/workflow/graph_pseudo.py
+@@ -189,10 +189,38 @@
+             yield (table, index, column), old[column], new[column]
+ 
+ 
++# Only Train self-checks use this fixed vocabulary. Do not return exceptions,
++# file names, table coordinates, input data, or a validation comparison here.
++_TRAIN_REVIEW_HINTS = {
++    "review original_value differs from raw input":
++        "Train original_value mismatch. Save each original CSV string before any edits. "
++        "Check the 1-based raw row, and keep the first original if several rules edit one cell.",
++    "review repaired_value differs from saved repair":
++        "Train repaired_value mismatch. Record the final CSV string written after all rules. "
++        "Keep unchanged cells identical, including empty strings and whitespace.",
++    "review values do not match original and repaired cells":
++        "Both Train values disagree. Check 1-based raw row positions, column names and field strings "
++        "against raw and repaired CSVs. Do not sort or remove rows in the repair stage.",
++    "changed cell requires an explicit error decision and a confirmed repair":
++        "Train change and review disagree. Each edit needs one error review with repair_confirmed=1. "
++        "For an unchanged cell use 0 and identical values. Check incidental CSV conversions.",
++}
++
++
++def train_review_hint(exc):
++    if type(exc) is ValueError and len(exc.args) == 1 and type(exc.args[0]) is str:
++        return _TRAIN_REVIEW_HINTS.get(exc.args[0])
++    return None
++
++
+ def _check_review(review, old, new):
+     decision, reported_old, reported_new, confirmed = review
+-    if (reported_old, reported_new) != (old, new):
++    if reported_old != old and reported_new != new:
+         raise ValueError("review values do not match original and repaired cells")
++    if reported_old != old:
++        raise ValueError("review original_value differs from raw input")
++    if reported_new != new:
++        raise ValueError("review repaired_value differs from saved repair")
+     if confirmed != (old != new) or (confirmed and decision != "error"):
+         raise ValueError("changed cell requires an explicit error decision and a confirmed repair")
+ 
+--- a/agent/graph_val_runner.py
++++ b/agent/graph_val_runner.py
+@@ -29,7 +29,7 @@
+ from agent.harness import _RedactingTee, _turn_metrics
+ from agent.harness_sandbox import require_path_isolated, sandbox_visible_recursive_roots
+ from agent.worker_client import JsonlWorkerClient, SandboxedWorkerConfig, build_sandboxed_worker_launch
+-from workflow.graph_pseudo import select_reviewed_cells, _TRACE_COLUMNS, ReviewFormatError
++from workflow.graph_pseudo import select_reviewed_cells, _TRACE_COLUMNS, ReviewFormatError, train_review_hint
+ from workflow.graph_replay import execute_stage, load_graph_submission, snapshot_code, tree_sha256
+ from workflow.harness_evaluation import load_evaluation_manifest, score_equal_weight_reference_directory
+ 
+@@ -454,6 +454,8 @@
+                         "required_action": "检查提交清单、两阶段脚本、复核表与原始坐标后重试。"}
+             if isinstance(exc, ReviewFormatError):
+                 feedback["review_error"] = str(exc)
++            elif hint := train_review_hint(exc):
++                feedback["review_error"] = hint
+         _write(checks / f"check_{self._checks:04d}.json", {**entry, "result": feedback})
+         return feedback
+ 

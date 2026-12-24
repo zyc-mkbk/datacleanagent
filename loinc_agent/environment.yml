@@ -1,0 +1,15 @@
+name: loinc-agent
+channels:
+  - conda-forge
+dependencies:
+  - python=3.11
+  - ripgrep
+  - pip
+  - pip:
+      - agentscope==2.0.12
+      - httpx==0.28.1
+      - openai==2.46.0
+      - pandas==2.3.3
+      - pydantic==2.13.4
+      - PyYAML==6.0.3
+      - pytest==9.2.0

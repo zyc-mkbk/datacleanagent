@@ -1,0 +1,9 @@
+{
+  "definition": {"version": "10", "include": ["K29.*"]},
+  "candidates": [
+    {"version": "9", "code": "530*"},
+    {"version": "9", "code": "534*"},
+    {"version": "9", "code": "535*"},
+    {"version": "10", "code": "K29.70"}
+  ]
+}

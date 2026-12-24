@@ -388,7 +388,8 @@ class TwelveTableWorker(ScriptedWorker):
         return {"tool_calls": 3 if self.round == 1 else 0}
 
 
-def test_twelve_tables_real_two_fits_from_seed_and_selfcheck(tmp_path, monkeypatch):
+@pytest.mark.parametrize("tier", ["k29-1p6", "k29-4p7"])
+def test_twelve_tables_real_two_fits_from_seed_and_selfcheck(tmp_path, monkeypatch, tier):
     import zipfile
     pytest.importorskip("torch")
     pytest.importorskip("transformers")
@@ -400,8 +401,8 @@ def test_twelve_tables_real_two_fits_from_seed_and_selfcheck(tmp_path, monkeypat
     columns["admissions.csv"].append("subject_id")
     columns["icu/icustays.csv"].extend(["subject_id", "hadm_id"])
     from benchmarks.profiles import PROFILES, digest
-    profile = dict(PROFILES["k29-1p6"], keys_sha256={})
-    monkeypatch.setitem(PROFILES, "k29-1p6", profile)
+    profile = dict(PROFILES[tier], keys_sha256={})
+    monkeypatch.setitem(PROFILES, tier, profile)
     dirty, clean = tmp_path / "dirty", tmp_path / "clean"
     names = {"admissions.csv": "hosp/admissions.csv", "diagnoses.csv": "hosp/diagnoses_icd.csv",
              "demographics.csv": "hosp/patients.csv"}
@@ -413,14 +414,8 @@ def test_twelve_tables_real_two_fits_from_seed_and_selfcheck(tmp_path, monkeypat
             write_csv(folder / "keys.csv", ["hadm_id"], [[str(count)]])
         profile["keys_sha256"][split] = digest(dirty / split / "keys.csv")
         location = dict(raw_file="icu/chartevents.csv", raw_row_index=0, column="valuenum", source_error_id="demo")
-        injected = dict(**location, operation="cell_update", clean_value="120", dirty_value="700",
-                        error_subtype="mimic_native_synthetic")
         native = dict(**location, split=split, raw_dirty_value="700", repaired_value="120",
                       detection_mode="T2_impossible", also_had_injection="yes")
-        misplaced = dict(injected, column="subject_id", source_error_id="synthetic-link", clean_value="1",
-                         dirty_value="9", error_subtype="synthetic")
-        write_csv(dirty / split / "modification_log.csv", list(injected),
-                  [list(injected.values()), list(misplaced.values())])
         write_csv(dirty / split / "mimic_native_error_log.csv", list(native), [list(native.values())])
         for name, header in columns.items():
             filename = names.get(name, name)
@@ -446,7 +441,7 @@ def test_twelve_tables_real_two_fits_from_seed_and_selfcheck(tmp_path, monkeypat
     config = GraphValConfig(project_root=root, experiment_dir=val, train_raw=dirty / "train/raw",
         train_reference=dirty / "train/reference", validation_raw=dirty / "validation/raw",
         validation_gold=dirty / "validation/reference", evaluation_manifest=manifest,
-        max_rounds=3, batch_size=8, benchmark_profile="k29-1p6",
+        max_rounds=3, batch_size=8, benchmark_profile=tier,
         graph_cache_dir=tmp_path / "shared", device=os.environ.get("DCA_SYNTHETIC_DEVICE", "cpu"),
         # Keep the tiny model's anchors unflagged for the deterministic training fixture.
         # Double-alarm adjudication is exercised in test_graph_traces.
@@ -468,7 +463,11 @@ def test_twelve_tables_real_two_fits_from_seed_and_selfcheck(tmp_path, monkeypat
     records = [read_json(path / "round.json") for path in rounds]
     for path, record in zip(rounds, records):
         cells = read_json(path / "feedback_cell_metrics.json")
-        assert cells["status"] == "PASS"
+        assert cells["status"] == "PASS" and cells["caliber"] == "final"
+        public = read_json(val / "host/public_feedback" / (path.name + ".json"))
+        assert public["error_metrics_scope"] == "final"
+        for key in ("detection", "repair"):
+            assert public["error_" + key]["f1"] == round(cells["groups"]["all"][key]["f1"], 3)
         assert cells["evidence_sha256"] == hashlib.sha256(Path(record["combined_predictions"]).read_bytes()).hexdigest()
         assert list(path.rglob("feedback_cell_metrics.json")) == [path / "feedback_cell_metrics.json"]
     assert [r["self_checks"] for r in records] == [3, 0, 0]
@@ -518,7 +517,10 @@ def test_twelve_tables_real_two_fits_from_seed_and_selfcheck(tmp_path, monkeypat
     test = val.parent / "test/host"
     assert read_json(test / "run_report.json")["test_execution_count"] == 1
     summary = read_json(test / "joint_report.json")
-    assert len(summary["historical"]) == 7 and summary["test_execution_count"] == 1
+    assert summary["error_metrics_scope"] == "final" and summary["test_execution_count"] == 1
+    assert summary["final"] == read_json(test / "error_metrics/final.json")["groups"]["all"]
+    assert "historical" not in summary and not (test / ".graph_indexes").exists()
+    assert "final" in (test / "joint_report.md").read_text()
     args.stage = "rescore"
     assert asyncio.run(execute(args)) == 0
     assert read_json(test / "joint_report.json") == summary

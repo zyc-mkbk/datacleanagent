@@ -1,15 +1,19 @@
-#!/usr/bin/env python3
+#!/usr/bin/env python
 """Terminal entry point for Data Clean Agent."""
 import argparse
 import runpy
 import sys
 
-COMMANDS = {"benchmark": "benchmarks", "newdata": "newdata", "graph": "graph"}
+COMMANDS = {"benchmark": "benchmarks", "newdata": "newdata", "graph": "graph",
+            "loinc": "loinc_agent", "hpo": "hpo_agent", "icd": "icd_agent",
+            "mondo": "mondo_agent", "knowledge": "knowledge", "icd-mondo": "icd_mondo"}
 
 
 def main():
     parser = argparse.ArgumentParser(prog="dataclean", description="Data Clean Agent 数据清洗终端")
-    parser.add_argument("command", choices=COMMANDS, help="benchmark 复现实验；newdata 新数据清洗；graph 图检测与联合清洗")
+    parser.add_argument("command", choices=COMMANDS,
+                        help="benchmark 复现实验，newdata 新数据清洗，graph 图检测与联合清洗，"
+                             "loinc 检验对齐，hpo 表型对齐，icd 诊断码，mondo 疾病本体，knowledge 知识库接口，icd-mondo 可选的联合查询")
     if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help"):
         parser.print_help()
         return

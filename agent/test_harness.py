@@ -150,7 +150,9 @@ class _GraphBinding:
         if _file_sha256(evaluation) != manifest["evaluation_manifest_sha256"]:
             raise ValueError("graph evaluation manifest changed")
         tables = set(json.loads(evaluation.read_bytes())["files"])
-        if not tables or (config.get("benchmark_profile") == "k29-1p6" and len(tables) != 12):
+        from graph.profiles import graph_profile
+        cohort = graph_profile(config.get("benchmark_profile", ""))
+        if not tables or (cohort and len(tables) != cohort.targets):
             raise ValueError("invalid graph target tables")
         identity = {
             "validation_experiment": str(host.parent),

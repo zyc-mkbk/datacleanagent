@@ -1,0 +1,13 @@
+item,phenotype,assertion
+P01,High blood sugar,present
+P02,Hypoglycemia,present
+P03,Glucose,present
+P04,Fever,absent
+P05,Seizure,uncertain
+P06,Ataxia,family_history
+P07,Seizure,present
+P08,Hypokalemia,present
+P09,Hyperkalemia,present
+P10,Fever,present
+P11,Tachycardia,present
+P12,Potassium,present

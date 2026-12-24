@@ -157,6 +157,11 @@ def round_summary(feedback: dict) -> str:
     stats = feedback["progress"]
     lines = [title, "", f"Val 综合分 {feedback['current_score']:.6f}，Train {feedback['train_score']:.6f}，"
              f"主动自检 {stats['self_checks']} 次。"]
+    if feedback.get("error_metrics_scope") == "final":
+        for key, title in (("error_detection", "检测"), ("error_repair", "修复")):
+            rates = feedback[key]
+            lines.append(f"final {title} P / R / F1 为 " +
+                         " / ".join(_f1(rates[name]) for name in ("precision", "recall", "f1")) + "。")
     if stats["previous_round"] is None:
         lines.append("首次有效评分，无对照。")
     else:

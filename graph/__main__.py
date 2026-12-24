@@ -17,6 +17,7 @@ from agent.test_harness import (
     TestHarness, TestHarnessConfig, TestPreflight, TestPreflightConfig,
     _atomic_json, _run_frozen_replay,
 )
+from scoring.final import score_final
 from scoring.score_joint_cells import score_split
 
 
@@ -32,9 +33,10 @@ async def replay_graph(request):
     return await _run_frozen_replay(replace(request, train_reference=None), sandbox_prefix=_offline_graph_sandbox(frozen=True))
 
 
-def cell_report(dirty, clean, evidence, output):
+def cell_report(dirty, clean, evidence, output, final=False):
     try:
-        report = score_split(dirty, clean, evidence=evidence)
+        score = score_final if final else score_split
+        report = score(dirty, clean, evidence=evidence)
     except (ValueError, KeyError, FileNotFoundError, csv.Error, zipfile.BadZipFile) as exc:
         # The frozen evidence can be scored again without another Test replay.
         report = {"status": "FAILED", "error_type": type(exc).__name__,
@@ -44,6 +46,16 @@ def cell_report(dirty, clean, evidence, output):
 
 
 async def execute(args):
+    if args.stage == "preflight-script":
+        from workflow.graph_script_preflight import preflight_winner
+        pin = await preflight_winner(args.val_dir, args.output, progress=lambda phase: print(phase, flush=True))
+        print(json.dumps({"phase": "preflight-script", "snapshot": pin["snapshot"], "test_executions": 0}))
+        return 0
+    if args.stage == "export-script":
+        from workflow.graph_script_export import export_winner
+        report = export_winner(args.val_dir.expanduser(), args.output.expanduser().absolute())
+        print(json.dumps(report), flush=True)
+        return 0
     cfg = load_config(args.config.expanduser().resolve())
     project = Path(__file__).resolve().parents[1]
     if cfg.project_root != project:
@@ -113,7 +125,7 @@ async def execute(args):
         for directory, raw, clean in (("train", cfg.train_raw, "train"), ("validation", cfg.validation_raw, "val")):
             metrics[directory] = cell_report(
                 raw.parent, args.clean_root / clean, replay / directory / "review/combined_predictions.csv",
-                val / "host" / f"{directory}_cell_metrics.json")
+                val / "host" / f"{directory}_cell_metrics.json", bool(reports and reports.final))
         if reports and not all(metrics.values()):
             print(json.dumps({"phase": "cell_metrics", "passed": metrics, "test_execution_count": 0}), flush=True)
             return 1
@@ -135,7 +147,8 @@ async def execute(args):
         summary = await reports.score(harness)
         metrics["test"] = summary["status"] == "PASS"
         print(json.dumps({"phase": "joint_report", "composite": summary["composite"],
-                          "historical": list(summary["historical"])}), flush=True)
+                          "error_metrics_scope": summary.get("error_metrics_scope", "historical"),
+                          "errors": summary.get("final"), "historical": list(summary.get("historical", {}))}), flush=True)
     else:
         metrics["test"] = cell_report(args.test_raw.parent, args.clean_root / "test",
                                      result.result_package / "graph_detection.zip", test / "host/test_cell_metrics.json")
@@ -146,12 +159,19 @@ async def execute(args):
 def main():
     parser = argparse.ArgumentParser(prog="dataclean graph", description="R-GCN 图检测与 Agent 联合清洗")
     stages = parser.add_subparsers(dest="stage", required=True)
+    for command, help_text in (
+        ("export-script", "导出已核验的离线脚本，不启动 Test"),
+        ("preflight-script", "复核冻结脚本在 Train 和 Val 的输出并生成预检凭据，不启动 Test"),
+    ):
+        stage = stages.add_parser(command, help=help_text)
+        stage.add_argument("--val-dir", type=Path, required=True)
+        stage.add_argument("--output", type=Path, required=True)
     for name in ("validate", "preflight", "test", "run", "rescore"):
         stage = stages.add_parser(name)
         stage.add_argument("--config", type=Path, required=True)
         if name != "preflight":
             stage.add_argument("--prompt-file", type=Path, required=name != "test",
-                               help="本次 Val 使用的提示词，K29 图评分必须提供")
+                               help="本次 Val 使用的提示词，正式图评分必须提供")
         if name == "validate":
             stage.add_argument("--clean-root", type=Path, help="可选的宿主干净源表根目录，验证只使用 val 子目录")
         if name in ("preflight", "test", "run"):
